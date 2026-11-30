@@ -1851,6 +1851,7 @@ static bool pj_arith_bridge_enabled(void) {
 typedef enum {
     PJ_ARITH_NODE_VAR,
     PJ_ARITH_NODE_UNIFORM_VAR,
+    PJ_ARITH_NODE_UNIFORM_CONVERSION,
     PJ_ARITH_NODE_LITERAL,
     PJ_ARITH_NODE_UNARY,
     PJ_ARITH_NODE_BINARY,
@@ -1907,6 +1908,31 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         return -1;
     }
 
+    /* A uniform integer-to-float conversion is non-failing and can execute
+     * once after the unmasked kernel's positive-count guard. Keep the original
+     * source type and runtime cast (not a preparation-time rounded literal).
+     * Only direct uniform leaves qualify: checked/computed weak subtrees and
+     * per-lane casts still use the ordinary lowering. Masked kernels are not
+     * routed through this bridge, preserving participation and FP behavior. */
+    if (pj_float(dag->dtype) && IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1) {
+        const me_expr *arg = n->parameters[0];
+        if (arg && pj_integral(arg->dtype) && TYPE_MASK(arg->type) == ME_VARIABLE &&
+            is_synthetic_address(arg->bound)) {
+            int index = (int)((const char *)arg->bound - synthetic_var_addresses);
+            if (index >= 0 && index < p->n_inputs &&
+                (p->vars.uniform[index] || (arg->flags & ME_EXPR_FLAG_UNIFORM_INPUT))) {
+                int idx = dag->count++;
+                pj_arith_node *node = &dag->nodes[idx];
+                node->expr = n;
+                node->uses = 1;
+                node->temp_slot = node->left = node->right = node->scalar_id = -1;
+                node->var_index = index;
+                node->kind = PJ_ARITH_NODE_UNIFORM_CONVERSION;
+                node->uniform = true;
+                return idx;
+            }
+        }
+    }
 
     int kind = TYPE_MASK(n->type);
     if (kind == ME_VARIABLE) {
@@ -2132,7 +2158,8 @@ static bool pj_match_arith_tree(pj_arith_dag *dag, const me_dsl_compiled_program
         pj_arith_node *node = &dag->nodes[i];
         if (node->kind == PJ_ARITH_NODE_LITERAL) {
             node->scalar_id = n_literals++;
-        } else if (node->uniform && (node->kind == PJ_ARITH_NODE_UNARY || node->kind == PJ_ARITH_NODE_BINARY)) {
+        } else if (node->uniform && (node->kind == PJ_ARITH_NODE_UNARY ||
+                   node->kind == PJ_ARITH_NODE_BINARY || node->kind == PJ_ARITH_NODE_UNIFORM_CONVERSION)) {
             node->scalar_id = n_uniform_subs++;
         }
     }
@@ -2209,7 +2236,9 @@ static void pj_arith_node_scalar_name(const pj_arith_dag *dag, int idx, char *bu
 static void pj_arith_emit_uniform_expr(const pj_arith_dag *dag, int idx, char *buf, size_t cap) {
     const pj_arith_node *node = &dag->nodes[idx];
     bool integer = pj_integer(dag->dtype);
-    if (node->kind == PJ_ARITH_NODE_UNARY) {
+    if (node->kind == PJ_ARITH_NODE_UNIFORM_CONVERSION) {
+        snprintf(buf, cap, "((%s)pj_input_%d[0])", dag->var_type, node->var_index);
+    } else if (node->kind == PJ_ARITH_NODE_UNARY) {
         char child_name[64];
         pj_arith_node_scalar_name(dag, node->left, child_name, sizeof(child_name));
         if (integer) {
@@ -2281,7 +2310,8 @@ static bool pj_emit_arith_bridge(const pj_arith_dag *dag, me_dsl_compiled_progra
     /* Uniform subtrees */
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *node = &dag->nodes[i];
-        if (node->uniform && (node->kind == PJ_ARITH_NODE_UNARY || node->kind == PJ_ARITH_NODE_BINARY)) {
+        if (node->uniform && (node->kind == PJ_ARITH_NODE_UNARY ||
+            node->kind == PJ_ARITH_NODE_BINARY || node->kind == PJ_ARITH_NODE_UNIFORM_CONVERSION)) {
             char expr_str[256];
             pj_arith_emit_uniform_expr(dag, i, expr_str, sizeof(expr_str));
             if (!pj_append(out, "    const %s pj_u%d = ((volatile %s){ %s });\n",
