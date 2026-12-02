@@ -40,23 +40,56 @@ static inline bool dsl_menudet_sum_integer(me_dtype source, const void *values,
     const unsigned char *data = values;
     uint64_t sum = initial;
 #define SUM_SIGNED(type, expression) do { \
-    for (size_t i = 0; i < count; i++) { \
-        type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
-        int64_t value = (expression); \
-        if (checked) { \
+    if (!checked) { \
+        uint64_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; \
+        size_t i = 0; \
+        for (; i + 8 <= count; i += 8) { \
+            type blk[8]; memcpy(blk, data + i * sizeof(type), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                type raw = blk[k]; \
+                acc[k] += (uint64_t)(int64_t)(expression); \
+            } \
+        } \
+        sum += ((acc[0] + acc[1]) + (acc[2] + acc[3])) + \
+               ((acc[4] + acc[5]) + (acc[6] + acc[7])); \
+        for (; i < count; i++) { \
+            type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            sum += (uint64_t)(int64_t)(expression); \
+        } \
+    } else { \
+        for (size_t i = 0; i < count; i++) { \
+            type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            int64_t value = (expression); \
             int64_t current; memcpy(&current, &sum, sizeof(current)); \
             if ((value > 0 && current > INT64_MAX - value) || \
                 (value < 0 && current < INT64_MIN - value)) return false; \
+            sum += (uint64_t)value; \
         } \
-        sum += (uint64_t)value; \
     } \
 } while (0)
 #define SUM_UNSIGNED(type) do { \
-    for (size_t i = 0; i < count; i++) { \
-        type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
-        uint64_t value = raw; \
-        if (checked && sum > UINT64_MAX - value) return false; \
-        sum += value; \
+    if (!checked) { \
+        uint64_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; \
+        size_t i = 0; \
+        for (; i + 8 <= count; i += 8) { \
+            type blk[8]; memcpy(blk, data + i * sizeof(type), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                acc[k] += (uint64_t)blk[k]; \
+            } \
+        } \
+        sum += ((acc[0] + acc[1]) + (acc[2] + acc[3])) + \
+               ((acc[4] + acc[5]) + (acc[6] + acc[7])); \
+        for (; i < count; i++) { \
+            type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            sum += (uint64_t)raw; \
+        } \
+    } else { \
+        for (size_t i = 0; i < count; i++) { \
+            type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            uint64_t value = raw; \
+            if (sum > UINT64_MAX - value) return false; \
+            sum += value; \
+        } \
     } \
 } while (0)
     switch (source) {
@@ -109,19 +142,54 @@ static inline bool dsl_menudet_prod_integer(me_dtype source, const void *values,
     const unsigned char *data = values;
     uint64_t product = initial;
 #define PROD_SIGNED(type, expression) do { \
-    for (size_t i = 0; i < count; i++) { \
-        type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
-        int64_t value = (expression), current; \
-        memcpy(&current, &product, sizeof(current)); \
-        if (checked && !dsl_menudet_product_checked(current, value)) return false; \
-        product *= (uint64_t)value; \
+    if (!checked) { \
+        uint64_t acc[8] = {1, 1, 1, 1, 1, 1, 1, 1}; \
+        size_t i = 0; \
+        for (; i + 8 <= count; i += 8) { \
+            type blk[8]; memcpy(blk, data + i * sizeof(type), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                type raw = blk[k]; \
+                acc[k] *= (uint64_t)(int64_t)(expression); \
+            } \
+        } \
+        product *= ((acc[0] * acc[1]) * (acc[2] * acc[3])) * \
+                   ((acc[4] * acc[5]) * (acc[6] * acc[7])); \
+        for (; i < count; i++) { \
+            type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            product *= (uint64_t)(int64_t)(expression); \
+        } \
+    } else { \
+        for (size_t i = 0; i < count; i++) { \
+            type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            int64_t value = (expression), current; \
+            memcpy(&current, &product, sizeof(current)); \
+            if (!dsl_menudet_product_checked(current, value)) return false; \
+            product *= (uint64_t)value; \
+        } \
     } \
 } while (0)
 #define PROD_UNSIGNED(type) do { \
-    for (size_t i = 0; i < count; i++) { \
-        type value; memcpy(&value, data + i * sizeof(value), sizeof(value)); \
-        if (checked && value && product > UINT64_MAX / value) return false; \
-        product *= (uint64_t)value; \
+    if (!checked) { \
+        uint64_t acc[8] = {1, 1, 1, 1, 1, 1, 1, 1}; \
+        size_t i = 0; \
+        for (; i + 8 <= count; i += 8) { \
+            type blk[8]; memcpy(blk, data + i * sizeof(type), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                acc[k] *= (uint64_t)blk[k]; \
+            } \
+        } \
+        product *= ((acc[0] * acc[1]) * (acc[2] * acc[3])) * \
+                   ((acc[4] * acc[5]) * (acc[6] * acc[7])); \
+        for (; i < count; i++) { \
+            type value; memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+            product *= (uint64_t)value; \
+        } \
+    } else { \
+        for (size_t i = 0; i < count; i++) { \
+            type value; memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+            if (value && product > UINT64_MAX / value) return false; \
+            product *= (uint64_t)value; \
+        } \
     } \
 } while (0)
     switch (source) {

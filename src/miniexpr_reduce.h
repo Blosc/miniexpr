@@ -114,7 +114,14 @@ static inline bool me_moments_span(me_dtype dtype, const void *values,
     const unsigned char *data = (const unsigned char *)values; \
     TYPE first; memcpy(&first, data, sizeof(first)); \
     double origin = first, sums[8] = {0}; \
-    for (size_t i = 0; i < count; i++) { \
+    size_t i = 0; \
+    for (; i + 8 <= count; i += 8) { \
+        TYPE blk[8]; memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+        for (size_t k = 0; k < 8; k++) { \
+            sums[k] += (double)blk[k] - origin; \
+        } \
+    } \
+    for (; i < count; i++) { \
         TYPE raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
         sums[i % 8] += (double)raw - origin; \
     } \
@@ -124,7 +131,14 @@ static inline bool me_moments_span(me_dtype dtype, const void *values,
     bool absolute = !isfinite(offset) && isfinite(origin); \
     if (absolute) { \
         memset(sums, 0, sizeof(sums)); \
-        for (size_t i = 0; i < count; i++) { \
+        i = 0; \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                sums[k] += (double)blk[k] / (double)count; \
+            } \
+        } \
+        for (; i < count; i++) { \
             TYPE raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
             sums[i % 8] += (double)raw / (double)count; \
         } \
@@ -132,7 +146,25 @@ static inline bool me_moments_span(me_dtype dtype, const void *values,
                  ((sums[4] + sums[5]) + (sums[6] + sums[7])); \
     } \
     memset(sums, 0, sizeof(sums)); \
-    for (size_t i = 0; i < count; i++) { \
+    i = 0; \
+    if (absolute) { \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                double deviation = (double)blk[k] - offset; \
+                sums[k] += deviation * deviation; \
+            } \
+        } \
+    } else { \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                double deviation = ((double)blk[k] - origin) - offset; \
+                sums[k] += deviation * deviation; \
+            } \
+        } \
+    } \
+    for (; i < count; i++) { \
         TYPE raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
         double deviation = absolute ? (double)raw - offset : ((double)raw - origin) - offset; \
         sums[i % 8] += deviation * deviation; \
@@ -322,82 +354,13 @@ static inline bool me_argextrema_update(me_dtype dtype, const void *values,
 
 /* Float extrema retain the first NaN payload (quieting signaling NaNs),
  * prefer -0 for min and +0 for max, and inspect every lane for FP status.
- * Integer callers use the existing typed shared reducer.
+ * Value-only extrema for resident or decoded spans; integer accumulator
+ * bits use the sign- or zero-extended value, matching the graph adapter.
  */
-static inline bool me_extrema_float(me_dtype dtype, const void *values,
-    size_t count, uint64_t initial, bool initialized, bool minimum, uint64_t *out) {
-    const unsigned char *data = (const unsigned char *)values;
-    double best = 0;
-    if (initialized) {
-        if (dtype == ME_FLOAT32) {
-            float value; memcpy(&value, &initial, sizeof(value)); best = value;
-        } else if (dtype == ME_FLOAT64) {
-            memcpy(&best, &initial, sizeof(best));
-        } else return false;
-    }
-    if (dtype != ME_FLOAT32 && dtype != ME_FLOAT64) return false;
-    for (size_t i = 0; i < count; i++) {
-        double value;
-        if (dtype == ME_FLOAT32) {
-            float raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); value = raw;
-        } else {
-            memcpy(&value, data + i * sizeof(value), sizeof(value));
-        }
-        if (!initialized) best = value;
-        else if (isnan(best)) { /* Keep first NaN, but still inspect each lane. */
-            (void)isnan(value);
-        } else if (isnan(value) || (minimum ? value < best : value > best) ||
-                   (value == 0 && best == 0 && (minimum ? signbit(value) : !signbit(value)))) {
-            best = value;
-        }
-        initialized = true;
-    }
-    if (!initialized) return false;
-    /* Quiet the selected NaN without replacing its payload. */
-    if (isnan(best)) best = best + best;
-    *out = 0;
-    if (dtype == ME_FLOAT32) {
-        float value = (float)best; memcpy(out, &value, sizeof(value));
-    } else memcpy(out, &best, sizeof(best));
-    return true;
-}
-
-/* Value-only extrema for resident or decoded spans. Integer accumulator
- * bits use the sign- or zero-extended value, matching the graph adapter. */
-static inline bool me_extrema_span(me_dtype dtype, const void *values, size_t count,
-    uint64_t initial, bool initialized, bool minimum, uint64_t *out) {
-    const unsigned char *data = (const unsigned char *)values;
-#define EXTREMA(type, expression) do { \
-    uint64_t best = initial; \
-    for (size_t i = 0; i < count; i++) { \
-        type raw; memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
-        expression value = raw, current; memcpy(&current, &best, sizeof(current)); \
-        if (!initialized || (minimum ? value < current : value > current)) best = (uint64_t)value; \
-        initialized = true; \
-    } \
-    *out = best; \
-} while (0)
-    switch (dtype) {
-    case ME_BOOL: EXTREMA(bool, uint64_t); break;
-    case ME_INT8: EXTREMA(int8_t, int64_t); break;
-    case ME_INT16: EXTREMA(int16_t, int64_t); break;
-    case ME_INT32: EXTREMA(int32_t, int64_t); break;
-    case ME_INT64: EXTREMA(int64_t, int64_t); break;
-    case ME_UINT8: EXTREMA(uint8_t, uint64_t); break;
-    case ME_UINT16: EXTREMA(uint16_t, uint64_t); break;
-    case ME_UINT32: EXTREMA(uint32_t, uint64_t); break;
-    case ME_UINT64: EXTREMA(uint64_t, uint64_t); break;
-    case ME_FLOAT32: {
-        return me_extrema_float(dtype, values, count, initial, initialized, minimum, out);
-    }
-    case ME_FLOAT64: {
-        return me_extrema_float(dtype, values, count, initial, initialized, minimum, out);
-    }
-    default: return false;
-    }
-#undef EXTREMA
-    return initialized;
-}
+bool me_extrema_float(me_dtype dtype, const void *values,
+    size_t count, uint64_t initial, bool initialized, bool minimum, uint64_t *out);
+bool me_extrema_span(me_dtype dtype, const void *values, size_t count,
+    uint64_t initial, bool initialized, bool minimum, uint64_t *out);
 
 #ifdef __cplusplus
 }

@@ -113,11 +113,100 @@ static void test_signaling_nan(void) {
     assert(merged.index == 1);
 }
 
+static void test_simd_spans(void) {
+    /* Exercise 8-way SIMD/unrolled paths (length 37: 4 full octets + 5 tail). */
+    double d[37];
+    float f[37];
+    int32_t i32[37];
+    uint64_t u64[37];
+    for (size_t i = 0; i < 37; i++) {
+        d[i] = (double)((int)i - 18) * 1.25;
+        f[i] = (float)((int)i - 18) * 1.25f;
+        i32[i] = (int32_t)i - 18;
+        u64[i] = (uint64_t)i + 1;
+    }
+    uint64_t out = 0;
+    double dval = 0.0;
+    float fval = 0.0f;
+    assert(me_extrema_span(ME_FLOAT64, d, 37, 0, false, true, &out));
+    memcpy(&dval, &out, 8);
+    assert(dval == -18.0 * 1.25);
+    assert(me_extrema_span(ME_FLOAT64, d, 37, 0, false, false, &out));
+    memcpy(&dval, &out, 8);
+    assert(dval == 18.0 * 1.25);
+    assert(me_extrema_span(ME_FLOAT32, f, 37, 0, false, true, &out));
+    memcpy(&fval, &out, 4);
+    assert(fval == -18.0f * 1.25f);
+    assert(me_extrema_span(ME_FLOAT32, f, 37, 0, false, false, &out));
+    memcpy(&fval, &out, 4);
+    assert(fval == 18.0f * 1.25f);
+    assert(me_extrema_span(ME_INT32, i32, 37, 0, false, true, &out));
+    assert((int64_t)out == -18);
+    assert(me_extrema_span(ME_INT32, i32, 37, 0, false, false, &out));
+    assert((int64_t)out == 18);
+    assert(me_extrema_span(ME_UINT64, u64, 37, 0, false, true, &out));
+    assert(out == 1);
+    assert(me_extrema_span(ME_UINT64, u64, 37, 0, false, false, &out));
+    assert(out == 37);
+
+    /* Signed zero preference on SIMD spans: -0.0 wins min, +0.0 wins max. */
+    double zeros[37];
+    for (size_t i = 0; i < 37; i++) {
+        zeros[i] = 0.0;
+    }
+    zeros[19] = -0.0;
+    assert(me_extrema_span(ME_FLOAT64, zeros, 37, 0, false, true, &out));
+    memcpy(&dval, &out, 8);
+    assert(dval == 0.0 && signbit(dval));
+    assert(me_extrema_span(ME_FLOAT64, zeros, 37, 0, false, false, &out));
+    memcpy(&dval, &out, 8);
+    assert(dval == 0.0 && !signbit(dval));
+
+    /* First-NaN payload preserved across multiple NaNs in SIMD spans. */
+    uint64_t nan1 = UINT64_C(0xfff8000000000011);
+    uint64_t nan2 = UINT64_C(0x7ff8000000000022);
+    memcpy(&d[13], &nan1, 8);
+    memcpy(&d[29], &nan2, 8);
+    assert(me_extrema_span(ME_FLOAT64, d, 37, 0, false, true, &out));
+    assert(out == nan1);
+    assert(me_extrema_span(ME_FLOAT64, d, 37, 0, false, false, &out));
+    assert(out == nan1);
+
+    uint32_t nan32_1 = 0xffc00011u;
+    uint32_t nan32_2 = 0x7fc00022u;
+    memcpy(&f[9], &nan32_1, 4);
+    memcpy(&f[35], &nan32_2, 4);
+    assert(me_extrema_span(ME_FLOAT32, f, 37, 0, false, true, &out));
+    assert((uint32_t)out == nan32_1);
+    assert(me_extrema_span(ME_FLOAT32, f, 37, 0, false, false, &out));
+    assert((uint32_t)out == nan32_1);
+
+    /* Unchecked integer sum/prod and truth spans over 37 elements. */
+    assert(me_sum_span(ME_INT32, i32, 37, 0, false, &out));
+    assert((int64_t)out == 0);
+    assert(me_sum_span(ME_UINT64, u64, 37, 0, false, &out));
+    assert(out == 37 * 38 / 2);
+    uint8_t ones[37];
+    for (size_t i = 0; i < 37; i++) {
+        ones[i] = (i < 5) ? 2 : 1;
+    }
+    assert(me_prod_span(ME_UINT8, ones, 37, 1, false, &out));
+    assert(out == 32);
+    bool truth = false;
+    assert(me_truth_span(ME_UINT8, ones, 37, true, true, &truth) && truth);
+    ones[23] = 0;
+    assert(me_truth_span(ME_UINT8, ones, 37, true, true, &truth) && !truth);
+    assert(me_truth_span(ME_UINT8, ones, 37, false, false, &truth) && truth);
+    assert(me_truth_span(ME_FLOAT64, zeros, 37, false, false, &truth) && !truth);
+    assert(me_truth_span(ME_FLOAT64, d, 37, false, false, &truth) && truth);
+}
+
 int main(void) {
     test_integers();
     test_floating(ME_FLOAT32);
     test_floating(ME_FLOAT64);
     test_signaling_nan();
+    test_simd_spans();
     me_argextrema_state state = {0};
     assert(!me_argextrema_update(ME_AUTO, NULL, 1, 0, true, &state));
     assert(!me_argextrema_merge(ME_AUTO, &state, 0, 0, true));

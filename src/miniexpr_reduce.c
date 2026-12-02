@@ -5,6 +5,14 @@
 #include "miniexpr_reduce.h"
 #include "dsl_menudet_reduce.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define ME_REDUCE_NEON 1
+#include <arm_neon.h>
+#elif (defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)) && !defined(_M_ARM64EC)
+#define ME_REDUCE_SSE2 1
+#include <emmintrin.h>
+#endif
+
 static bool reduce_float(me_dtype dtype) {
     return dtype == ME_FLOAT32 || dtype == ME_FLOAT64;
 }
@@ -101,52 +109,605 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
     }
     const unsigned char *data = (const unsigned char *)values;
     bool result = initial;
-#define TRUTH_SPAN(TYPE) do { \
-    for (size_t i = 0; i < count; i++) { \
-        TYPE value; \
-        memcpy(&value, data + i * sizeof(value), sizeof(value)); \
-        bool lane = value != 0; \
-        result = all ? (result && lane) : (result || lane); \
+#define TRUTH_INT_SPAN(TYPE) do { \
+    size_t i = 0; \
+    if (all) { \
+        uint8_t acc[8] = {1, 1, 1, 1, 1, 1, 1, 1}; \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; \
+            memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                acc[k] &= (uint8_t)(blk[k] != 0); \
+            } \
+        } \
+        result = result && ((acc[0] & acc[1] & acc[2] & acc[3] & \
+                             acc[4] & acc[5] & acc[6] & acc[7]) != 0); \
+        for (; i < count; i++) { \
+            TYPE value; \
+            memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+            result = result && (value != 0); \
+        } \
+    } else { \
+        TYPE acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; \
+            memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                acc[k] |= blk[k]; \
+            } \
+        } \
+        TYPE folded = (TYPE)(acc[0] | acc[1] | acc[2] | acc[3] | \
+                             acc[4] | acc[5] | acc[6] | acc[7]); \
+        result = result || (folded != 0); \
+        for (; i < count; i++) { \
+            TYPE value; \
+            memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+            result = result || (value != 0); \
+        } \
+    } \
+} while (0)
+#define TRUTH_FLOAT_SPAN(TYPE) do { \
+    size_t i = 0; \
+    if (all) { \
+        uint8_t acc[8] = {1, 1, 1, 1, 1, 1, 1, 1}; \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; \
+            memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                acc[k] &= (uint8_t)(blk[k] != (TYPE)0); \
+            } \
+        } \
+        result = result && ((acc[0] & acc[1] & acc[2] & acc[3] & \
+                             acc[4] & acc[5] & acc[6] & acc[7]) != 0); \
+        for (; i < count; i++) { \
+            TYPE value; \
+            memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+            result = result && (value != (TYPE)0); \
+        } \
+    } else { \
+        uint8_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; \
+        for (; i + 8 <= count; i += 8) { \
+            TYPE blk[8]; \
+            memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+            for (size_t k = 0; k < 8; k++) { \
+                acc[k] |= (uint8_t)(blk[k] != (TYPE)0); \
+            } \
+        } \
+        result = result || ((acc[0] | acc[1] | acc[2] | acc[3] | \
+                             acc[4] | acc[5] | acc[6] | acc[7]) != 0); \
+        for (; i < count; i++) { \
+            TYPE value; \
+            memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+            result = result || (value != (TYPE)0); \
+        } \
     } \
 } while (0)
     switch (source) {
-    case ME_BOOL:
-        for (size_t i = 0; i < count; i++) {
-            bool lane = data[i] != 0;
-            result = all ? (result && lane) : (result || lane);
-        }
-        break;
-    case ME_INT8: TRUTH_SPAN(int8_t); break;
-    case ME_INT16: TRUTH_SPAN(int16_t); break;
-    case ME_INT32: TRUTH_SPAN(int32_t); break;
-    case ME_INT64: TRUTH_SPAN(int64_t); break;
-    case ME_UINT8: TRUTH_SPAN(uint8_t); break;
-    case ME_UINT16: TRUTH_SPAN(uint16_t); break;
-    case ME_UINT32: TRUTH_SPAN(uint32_t); break;
-    case ME_UINT64: TRUTH_SPAN(uint64_t); break;
-    case ME_FLOAT32:
-        for (size_t i = 0; i < count; i++) {
-            float raw;
-            memcpy(&raw, data + i * sizeof(raw), sizeof(raw));
-            double value = raw;
-            bool lane = value != 0.0;
-            result = all ? (result && lane) : (result || lane);
-        }
-        break;
-    case ME_FLOAT64:
-        for (size_t i = 0; i < count; i++) {
-            double value;
-            memcpy(&value, data + i * sizeof(value), sizeof(value));
-            bool lane = value != 0.0;
-            result = all ? (result && lane) : (result || lane);
-        }
-        break;
+    case ME_BOOL: TRUTH_INT_SPAN(uint8_t); break;
+    case ME_INT8: TRUTH_INT_SPAN(uint8_t); break;
+    case ME_INT16: TRUTH_INT_SPAN(uint16_t); break;
+    case ME_INT32: TRUTH_INT_SPAN(uint32_t); break;
+    case ME_INT64: TRUTH_INT_SPAN(uint64_t); break;
+    case ME_UINT8: TRUTH_INT_SPAN(uint8_t); break;
+    case ME_UINT16: TRUTH_INT_SPAN(uint16_t); break;
+    case ME_UINT32: TRUTH_INT_SPAN(uint32_t); break;
+    case ME_UINT64: TRUTH_INT_SPAN(uint64_t); break;
+    case ME_FLOAT32: TRUTH_FLOAT_SPAN(float); break;
+    case ME_FLOAT64: TRUTH_FLOAT_SPAN(double); break;
     default:
         return false;
     }
-#undef TRUTH_SPAN
+#undef TRUTH_INT_SPAN
+#undef TRUTH_FLOAT_SPAN
     *out = result;
     return true;
+}
+
+static bool extrema_float_scalar(me_dtype dtype, const unsigned char *data,
+                                 size_t count, uint64_t initial, bool initialized,
+                                 bool minimum, uint64_t *out) {
+    double best = 0;
+    if (initialized) {
+        if (dtype == ME_FLOAT32) {
+            float value;
+            memcpy(&value, &initial, sizeof(value));
+            best = value;
+        } else {
+            memcpy(&best, &initial, sizeof(best));
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        double value;
+        if (dtype == ME_FLOAT32) {
+            float raw;
+            memcpy(&raw, data + i * sizeof(raw), sizeof(raw));
+            value = raw;
+        } else {
+            memcpy(&value, data + i * sizeof(value), sizeof(value));
+        }
+        if (!initialized) {
+            best = value;
+        } else if (isnan(best)) {
+            /* Keep first NaN, but still inspect each lane for FP status. */
+            (void)isnan(value);
+        } else if (isnan(value) || (minimum ? value < best : value > best) ||
+                   (value == 0 && best == 0 && (minimum ? signbit(value) : !signbit(value)))) {
+            best = value;
+        }
+        initialized = true;
+    }
+    if (!initialized) {
+        return false;
+    }
+    /* Quiet the selected NaN without replacing its payload. */
+    if (isnan(best)) {
+        best = best + best;
+    }
+    *out = 0;
+    if (dtype == ME_FLOAT32) {
+        float value = (float)best;
+        memcpy(out, &value, sizeof(value));
+    } else {
+        memcpy(out, &best, sizeof(best));
+    }
+    return true;
+}
+
+bool me_extrema_float(me_dtype dtype, const void *values,
+                      size_t count, uint64_t initial, bool initialized,
+                      bool minimum, uint64_t *out) {
+    if (!out || (count && !values) || (dtype != ME_FLOAT32 && dtype != ME_FLOAT64)) {
+        return false;
+    }
+    const unsigned char *data = (const unsigned char *)values;
+    if (count < 8) {
+        return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+    }
+    if (dtype == ME_FLOAT64) {
+        double init_val = 0.0;
+        if (initialized) {
+            memcpy(&init_val, &initial, sizeof(init_val));
+            if (isnan(init_val)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
+        }
+#if defined(ME_REDUCE_NEON)
+        double blk[8];
+        memcpy(blk, data, sizeof(blk));
+        float64x2_t v0 = vld1q_f64(blk + 0);
+        float64x2_t v1 = vld1q_f64(blk + 2);
+        float64x2_t v2 = vld1q_f64(blk + 4);
+        float64x2_t v3 = vld1q_f64(blk + 6);
+        size_t i = 8;
+        if (minimum) {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(double), sizeof(blk));
+                v0 = vminq_f64(v0, vld1q_f64(blk + 0));
+                v1 = vminq_f64(v1, vld1q_f64(blk + 2));
+                v2 = vminq_f64(v2, vld1q_f64(blk + 4));
+                v3 = vminq_f64(v3, vld1q_f64(blk + 6));
+            }
+            v0 = vminq_f64(v0, v1);
+            v2 = vminq_f64(v2, v3);
+            v0 = vminq_f64(v0, v2);
+            v0 = vminq_f64(v0, vextq_f64(v0, v0, 1));
+            for (; i < count; i++) {
+                double tail;
+                memcpy(&tail, data + i * sizeof(double), sizeof(tail));
+                v0 = vminq_f64(v0, vdupq_n_f64(tail));
+            }
+            if (initialized) {
+                v0 = vminq_f64(v0, vdupq_n_f64(init_val));
+            }
+        } else {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(double), sizeof(blk));
+                v0 = vmaxq_f64(v0, vld1q_f64(blk + 0));
+                v1 = vmaxq_f64(v1, vld1q_f64(blk + 2));
+                v2 = vmaxq_f64(v2, vld1q_f64(blk + 4));
+                v3 = vmaxq_f64(v3, vld1q_f64(blk + 6));
+            }
+            v0 = vmaxq_f64(v0, v1);
+            v2 = vmaxq_f64(v2, v3);
+            v0 = vmaxq_f64(v0, v2);
+            v0 = vmaxq_f64(v0, vextq_f64(v0, v0, 1));
+            for (; i < count; i++) {
+                double tail;
+                memcpy(&tail, data + i * sizeof(double), sizeof(tail));
+                v0 = vmaxq_f64(v0, vdupq_n_f64(tail));
+            }
+            if (initialized) {
+                v0 = vmaxq_f64(v0, vdupq_n_f64(init_val));
+            }
+        }
+        double res = vgetq_lane_f64(v0, 0);
+        if (isnan(res)) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
+        *out = 0;
+        memcpy(out, &res, sizeof(res));
+        return true;
+#elif defined(ME_REDUCE_SSE2)
+        double blk[8];
+        memcpy(blk, data, sizeof(blk));
+        __m128d v0 = _mm_loadu_pd(blk + 0);
+        __m128d v1 = _mm_loadu_pd(blk + 2);
+        __m128d v2 = _mm_loadu_pd(blk + 4);
+        __m128d v3 = _mm_loadu_pd(blk + 6);
+        __m128d unord = _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(v0, v0), _mm_cmpunord_pd(v1, v1)),
+                                  _mm_or_pd(_mm_cmpunord_pd(v2, v2), _mm_cmpunord_pd(v3, v3)));
+        size_t i = 8;
+        if (minimum) {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(double), sizeof(blk));
+                __m128d x0 = _mm_loadu_pd(blk + 0);
+                __m128d x1 = _mm_loadu_pd(blk + 2);
+                __m128d x2 = _mm_loadu_pd(blk + 4);
+                __m128d x3 = _mm_loadu_pd(blk + 6);
+                unord = _mm_or_pd(unord, _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(x0, x0), _mm_cmpunord_pd(x1, x1)),
+                                                   _mm_or_pd(_mm_cmpunord_pd(x2, x2), _mm_cmpunord_pd(x3, x3))));
+                v0 = _mm_min_pd(v0, x0);
+                v1 = _mm_min_pd(v1, x1);
+                v2 = _mm_min_pd(v2, x2);
+                v3 = _mm_min_pd(v3, x3);
+            }
+            v0 = _mm_min_pd(_mm_min_pd(v0, v1), _mm_min_pd(v2, v3));
+            v0 = _mm_min_sd(v0, _mm_unpackhi_pd(v0, v0));
+        } else {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(double), sizeof(blk));
+                __m128d x0 = _mm_loadu_pd(blk + 0);
+                __m128d x1 = _mm_loadu_pd(blk + 2);
+                __m128d x2 = _mm_loadu_pd(blk + 4);
+                __m128d x3 = _mm_loadu_pd(blk + 6);
+                unord = _mm_or_pd(unord, _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(x0, x0), _mm_cmpunord_pd(x1, x1)),
+                                                   _mm_or_pd(_mm_cmpunord_pd(x2, x2), _mm_cmpunord_pd(x3, x3))));
+                v0 = _mm_max_pd(v0, x0);
+                v1 = _mm_max_pd(v1, x1);
+                v2 = _mm_max_pd(v2, x2);
+                v3 = _mm_max_pd(v3, x3);
+            }
+            v0 = _mm_max_pd(_mm_max_pd(v0, v1), _mm_max_pd(v2, v3));
+            v0 = _mm_max_sd(v0, _mm_unpackhi_pd(v0, v0));
+        }
+        double res = _mm_cvtsd_f64(v0);
+        int any_nan = _mm_movemask_pd(unord) != 0;
+        for (; i < count; i++) {
+            double tail;
+            memcpy(&tail, data + i * sizeof(double), sizeof(tail));
+            any_nan |= (tail != tail);
+            if (minimum ? (tail < res) : (tail > res)) {
+                res = tail;
+            }
+        }
+        if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
+            res = init_val;
+        }
+        if (any_nan || res == 0.0) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
+        *out = 0;
+        memcpy(out, &res, sizeof(res));
+        return true;
+#else
+        double acc[8];
+        memcpy(acc, data, sizeof(acc));
+        int any_nan = 0;
+        for (size_t k = 0; k < 8; k++) {
+            any_nan |= (acc[k] != acc[k]);
+        }
+        size_t i = 8;
+        for (; i + 8 <= count; i += 8) {
+            double blk[8];
+            memcpy(blk, data + i * sizeof(double), sizeof(blk));
+            for (size_t k = 0; k < 8; k++) {
+                any_nan |= (blk[k] != blk[k]);
+                if (minimum ? (blk[k] < acc[k]) : (blk[k] > acc[k])) {
+                    acc[k] = blk[k];
+                }
+            }
+        }
+        double res = acc[0];
+        for (size_t k = 1; k < 8; k++) {
+            if (minimum ? (acc[k] < res) : (acc[k] > res)) {
+                res = acc[k];
+            }
+        }
+        for (; i < count; i++) {
+            double tail;
+            memcpy(&tail, data + i * sizeof(double), sizeof(tail));
+            any_nan |= (tail != tail);
+            if (minimum ? (tail < res) : (tail > res)) {
+                res = tail;
+            }
+        }
+        if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
+            res = init_val;
+        }
+        if (any_nan || res == 0.0) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
+        *out = 0;
+        memcpy(out, &res, sizeof(res));
+        return true;
+#endif
+    } else {
+        float init_val = 0.0f;
+        if (initialized) {
+            memcpy(&init_val, &initial, sizeof(init_val));
+            if (isnan(init_val)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
+        }
+#if defined(ME_REDUCE_NEON)
+        float blk[8];
+        memcpy(blk, data, sizeof(blk));
+        float32x4_t v0 = vld1q_f32(blk + 0);
+        float32x4_t v1 = vld1q_f32(blk + 4);
+        size_t i = 8;
+        if (minimum) {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(float), sizeof(blk));
+                v0 = vminq_f32(v0, vld1q_f32(blk + 0));
+                v1 = vminq_f32(v1, vld1q_f32(blk + 4));
+            }
+            v0 = vminq_f32(v0, v1);
+            float32x2_t pair = vmin_f32(vget_low_f32(v0), vget_high_f32(v0));
+            pair = vpmin_f32(pair, pair);
+            for (; i < count; i++) {
+                float tail;
+                memcpy(&tail, data + i * sizeof(float), sizeof(tail));
+                pair = vmin_f32(pair, vdup_n_f32(tail));
+            }
+            if (initialized) {
+                pair = vmin_f32(pair, vdup_n_f32(init_val));
+            }
+            float res = vget_lane_f32(pair, 0);
+            if (isnan(res)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
+            *out = 0;
+            memcpy(out, &res, sizeof(res));
+            return true;
+        } else {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(float), sizeof(blk));
+                v0 = vmaxq_f32(v0, vld1q_f32(blk + 0));
+                v1 = vmaxq_f32(v1, vld1q_f32(blk + 4));
+            }
+            v0 = vmaxq_f32(v0, v1);
+            float32x2_t pair = vmax_f32(vget_low_f32(v0), vget_high_f32(v0));
+            pair = vpmax_f32(pair, pair);
+            for (; i < count; i++) {
+                float tail;
+                memcpy(&tail, data + i * sizeof(float), sizeof(tail));
+                pair = vmax_f32(pair, vdup_n_f32(tail));
+            }
+            if (initialized) {
+                pair = vmax_f32(pair, vdup_n_f32(init_val));
+            }
+            float res = vget_lane_f32(pair, 0);
+            if (isnan(res)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
+            *out = 0;
+            memcpy(out, &res, sizeof(res));
+            return true;
+        }
+#elif defined(ME_REDUCE_SSE2)
+        float blk[8];
+        memcpy(blk, data, sizeof(blk));
+        __m128 v0 = _mm_loadu_ps(blk + 0);
+        __m128 v1 = _mm_loadu_ps(blk + 4);
+        __m128 unord = _mm_or_ps(_mm_cmpunord_ps(v0, v0), _mm_cmpunord_ps(v1, v1));
+        size_t i = 8;
+        if (minimum) {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(float), sizeof(blk));
+                __m128 x0 = _mm_loadu_ps(blk + 0);
+                __m128 x1 = _mm_loadu_ps(blk + 4);
+                unord = _mm_or_ps(unord, _mm_or_ps(_mm_cmpunord_ps(x0, x0), _mm_cmpunord_ps(x1, x1)));
+                v0 = _mm_min_ps(v0, x0);
+                v1 = _mm_min_ps(v1, x1);
+            }
+            v0 = _mm_min_ps(v0, v1);
+            v0 = _mm_min_ps(v0, _mm_movehl_ps(v0, v0));
+            v0 = _mm_min_ss(v0, _mm_shuffle_ps(v0, v0, 1));
+        } else {
+            for (; i + 8 <= count; i += 8) {
+                memcpy(blk, data + i * sizeof(float), sizeof(blk));
+                __m128 x0 = _mm_loadu_ps(blk + 0);
+                __m128 x1 = _mm_loadu_ps(blk + 4);
+                unord = _mm_or_ps(unord, _mm_or_ps(_mm_cmpunord_ps(x0, x0), _mm_cmpunord_ps(x1, x1)));
+                v0 = _mm_max_ps(v0, x0);
+                v1 = _mm_max_ps(v1, x1);
+            }
+            v0 = _mm_max_ps(v0, v1);
+            v0 = _mm_max_ps(v0, _mm_movehl_ps(v0, v0));
+            v0 = _mm_max_ss(v0, _mm_shuffle_ps(v0, v0, 1));
+        }
+        float res = _mm_cvtss_f32(v0);
+        int any_nan = _mm_movemask_ps(unord) != 0;
+        for (; i < count; i++) {
+            float tail;
+            memcpy(&tail, data + i * sizeof(float), sizeof(tail));
+            any_nan |= (tail != tail);
+            if (minimum ? (tail < res) : (tail > res)) {
+                res = tail;
+            }
+        }
+        if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
+            res = init_val;
+        }
+        if (any_nan || res == 0.0f) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
+        *out = 0;
+        memcpy(out, &res, sizeof(res));
+        return true;
+#else
+        float acc[8];
+        memcpy(acc, data, sizeof(acc));
+        int any_nan = 0;
+        for (size_t k = 0; k < 8; k++) {
+            any_nan |= (acc[k] != acc[k]);
+        }
+        size_t i = 8;
+        for (; i + 8 <= count; i += 8) {
+            float blk[8];
+            memcpy(blk, data + i * sizeof(float), sizeof(blk));
+            for (size_t k = 0; k < 8; k++) {
+                any_nan |= (blk[k] != blk[k]);
+                if (minimum ? (blk[k] < acc[k]) : (blk[k] > acc[k])) {
+                    acc[k] = blk[k];
+                }
+            }
+        }
+        float res = acc[0];
+        for (size_t k = 1; k < 8; k++) {
+            if (minimum ? (acc[k] < res) : (acc[k] > res)) {
+                res = acc[k];
+            }
+        }
+        for (; i < count; i++) {
+            float tail;
+            memcpy(&tail, data + i * sizeof(float), sizeof(tail));
+            any_nan |= (tail != tail);
+            if (minimum ? (tail < res) : (tail > res)) {
+                res = tail;
+            }
+        }
+        if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
+            res = init_val;
+        }
+        if (any_nan || res == 0.0f) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
+        *out = 0;
+        memcpy(out, &res, sizeof(res));
+        return true;
+#endif
+    }
+}
+
+bool me_extrema_span(me_dtype dtype, const void *values, size_t count,
+                     uint64_t initial, bool initialized, bool minimum, uint64_t *out) {
+    if (!out || (count && !values)) {
+        return false;
+    }
+    if (dtype == ME_FLOAT32 || dtype == ME_FLOAT64) {
+        return me_extrema_float(dtype, values, count, initial, initialized, minimum, out);
+    }
+    const unsigned char *data = (const unsigned char *)values;
+    if (dtype == ME_BOOL) {
+        if (!count) {
+            *out = initial;
+            return initialized;
+        }
+        bool truth = false;
+        if (!me_truth_span(ME_BOOL, values, count, minimum ? true : false, minimum, &truth)) {
+            return false;
+        }
+        uint64_t best = truth ? 1 : 0;
+        if (initialized) {
+            uint64_t cur = initial ? 1 : 0;
+            best = minimum ? (best < cur ? best : cur) : (best > cur ? best : cur);
+        }
+        *out = best;
+        return true;
+    }
+#define EXTREMA_INT(TYPE, WIDE) do { \
+    if (!count) { \
+        *out = initial; \
+        return initialized; \
+    } \
+    TYPE best_raw; \
+    size_t i = 0; \
+    if (count >= 8) { \
+        TYPE acc[8]; \
+        memcpy(acc, data, sizeof(acc)); \
+        i = 8; \
+        if (minimum) { \
+            for (; i + 8 <= count; i += 8) { \
+                TYPE blk[8]; \
+                memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+                for (size_t k = 0; k < 8; k++) { \
+                    if (blk[k] < acc[k]) { \
+                        acc[k] = blk[k]; \
+                    } \
+                } \
+            } \
+            best_raw = acc[0]; \
+            for (size_t k = 1; k < 8; k++) { \
+                if (acc[k] < best_raw) { \
+                    best_raw = acc[k]; \
+                } \
+            } \
+            for (; i < count; i++) { \
+                TYPE raw; \
+                memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+                if (raw < best_raw) { \
+                    best_raw = raw; \
+                } \
+            } \
+        } else { \
+            for (; i + 8 <= count; i += 8) { \
+                TYPE blk[8]; \
+                memcpy(blk, data + i * sizeof(TYPE), sizeof(blk)); \
+                for (size_t k = 0; k < 8; k++) { \
+                    if (blk[k] > acc[k]) { \
+                        acc[k] = blk[k]; \
+                    } \
+                } \
+            } \
+            best_raw = acc[0]; \
+            for (size_t k = 1; k < 8; k++) { \
+                if (acc[k] > best_raw) { \
+                    best_raw = acc[k]; \
+                } \
+            } \
+            for (; i < count; i++) { \
+                TYPE raw; \
+                memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+                if (raw > best_raw) { \
+                    best_raw = raw; \
+                } \
+            } \
+        } \
+    } else { \
+        memcpy(&best_raw, data, sizeof(best_raw)); \
+        for (i = 1; i < count; i++) { \
+            TYPE raw; \
+            memcpy(&raw, data + i * sizeof(raw), sizeof(raw)); \
+            if (minimum ? (raw < best_raw) : (raw > best_raw)) { \
+                best_raw = raw; \
+            } \
+        } \
+    } \
+    WIDE value = best_raw; \
+    if (initialized) { \
+        WIDE current; \
+        memcpy(&current, &initial, sizeof(current)); \
+        if (minimum ? (current < value) : (current > value)) { \
+            value = current; \
+        } \
+    } \
+    *out = (uint64_t)value; \
+    return true; \
+} while (0)
+    switch (dtype) {
+    case ME_INT8: EXTREMA_INT(int8_t, int64_t);
+    case ME_INT16: EXTREMA_INT(int16_t, int64_t);
+    case ME_INT32: EXTREMA_INT(int32_t, int64_t);
+    case ME_INT64: EXTREMA_INT(int64_t, int64_t);
+    case ME_UINT8: EXTREMA_INT(uint8_t, uint64_t);
+    case ME_UINT16: EXTREMA_INT(uint16_t, uint64_t);
+    case ME_UINT32: EXTREMA_INT(uint32_t, uint64_t);
+    case ME_UINT64: EXTREMA_INT(uint64_t, uint64_t);
+    default:
+        return false;
+    }
+#undef EXTREMA_INT
 }
 
 bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out) {
