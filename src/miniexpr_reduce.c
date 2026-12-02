@@ -162,7 +162,8 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
         for (; i < count; i++) { \
             TYPE value; \
             memcpy(&value, data + i * sizeof(value), sizeof(value)); \
-            result = result && (value != (TYPE)0); \
+            bool lane = value != (TYPE)0; \
+            result = result && lane; \
         } \
     } else { \
         uint8_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; \
@@ -178,7 +179,8 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
         for (; i < count; i++) { \
             TYPE value; \
             memcpy(&value, data + i * sizeof(value), sizeof(value)); \
-            result = result || (value != (TYPE)0); \
+            bool lane = value != (TYPE)0; \
+            result = result || lane; \
         } \
     } \
 } while (0)

@@ -185,18 +185,26 @@ static void test_simd_spans(void) {
     double qnan_zeros[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     memcpy(&qnan_zeros[3], &nan1, 8);
     for (int minimum = 0; minimum <= 1; minimum++) {
+#ifdef FE_INVALID
         feclearexcept(FE_ALL_EXCEPT);
+#endif
         assert(me_extrema_span(ME_FLOAT64, qnan_zeros, 8, 0, false, minimum, &out));
         assert(out == nan1);
+#ifdef FE_INVALID
         assert((fetestexcept(FE_INVALID)) == 0);
+#endif
     }
     float qnan_zeros32[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     memcpy(&qnan_zeros32[5], &nan32_1, 4);
     for (int minimum = 0; minimum <= 1; minimum++) {
+#ifdef FE_INVALID
         feclearexcept(FE_ALL_EXCEPT);
+#endif
         assert(me_extrema_span(ME_FLOAT32, qnan_zeros32, 8, 0, false, minimum, &out));
         assert((uint32_t)out == nan32_1);
+#ifdef FE_INVALID
         assert((fetestexcept(FE_INVALID)) == 0);
+#endif
     }
 
     /* Unchecked integer sum/prod and truth spans over 37 elements. */
