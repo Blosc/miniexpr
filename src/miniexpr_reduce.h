@@ -90,6 +90,11 @@ int me_pairwise_sum_append(me_pairwise_sum_state *state,
     const void *leaves, size_t count);
 int me_pairwise_sum_leaves(me_dtype dtype, const void *values,
     size_t count, void *leaves, size_t capacity);
+/* Merge an aligned suffix state into `dst` (whose partial leaf must be empty
+ * and whose leaf count must be aligned to `src`'s highest occupied tree level),
+ * preserving the exact bitwise carry tree of serial streaming. */
+int me_pairwise_sum_merge(me_pairwise_sum_state *dst,
+    const me_pairwise_sum_state *src);
 int me_pairwise_sum_finish(me_pairwise_sum_state *state, void *output);
 
 /* Packed doubles (count, origin, mean offset, M2), for embedding schedulers. Counts

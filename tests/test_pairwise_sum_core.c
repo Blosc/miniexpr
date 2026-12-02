@@ -124,6 +124,33 @@ static void test_dtype(me_dtype dtype) {
     assert(me_pairwise_sum_finish(&ref_state, &ref_out) == ME_PAIRWISE_SUM_SUCCESS);
     assert(me_pairwise_sum_finish(&fragmented, &fragmented_out) == ME_PAIRWISE_SUM_SUCCESS);
     assert(fragmented_out == ref_out);
+
+    /* Aligned power-of-2 merges must match serial streaming bit-for-bit. */
+    static const size_t step_leaves[] = {1, 2, 4, 8};
+    for (size_t s = 0; s < sizeof(step_leaves) / sizeof(step_leaves[0]); s++) {
+        size_t chunk = step_leaves[s] * ME_PAIRWISE_SUM_LEAF_ITEMS;
+        me_pairwise_sum_state merged;
+        assert(me_pairwise_sum_init(&merged, dtype) == ME_PAIRWISE_SUM_SUCCESS);
+        for (size_t off = 0; off < N; off += chunk) {
+            size_t count = N - off < chunk ? N - off : chunk;
+            me_pairwise_sum_state part;
+            assert(me_pairwise_sum_init(&part, dtype) == ME_PAIRWISE_SUM_SUCCESS);
+            assert(me_pairwise_sum_update(&part, (const unsigned char *)dense + off * width, count) == ME_PAIRWISE_SUM_SUCCESS);
+            assert(me_pairwise_sum_merge(&merged, &part) == ME_PAIRWISE_SUM_SUCCESS);
+        }
+        uint64_t merged_out = 0;
+        assert(me_pairwise_sum_finish(&merged, &merged_out) == ME_PAIRWISE_SUM_SUCCESS);
+        assert(merged_out == ref_out);
+    }
+    /* Reject misaligned merge (1 leaf followed by 2 leaves) and non-empty dst tail. */
+    me_pairwise_sum_state left, right;
+    assert(me_pairwise_sum_init(&left, dtype) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_init(&right, dtype) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_update(&left, dense, ME_PAIRWISE_SUM_LEAF_ITEMS) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_update(&right, dense, 2 * ME_PAIRWISE_SUM_LEAF_ITEMS) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_merge(&left, &right) == ME_PAIRWISE_SUM_ERR_INVALID_ARG);
+    assert(me_pairwise_sum_update(&left, dense, 1) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_merge(&left, &right) == ME_PAIRWISE_SUM_ERR_INVALID_ARG);
 }
 
 int main(void) {

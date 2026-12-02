@@ -658,6 +658,41 @@ int me_pairwise_sum_leaves(me_dtype dtype, const void *values,
 #endif
 }
 
+int me_pairwise_sum_merge(me_pairwise_sum_state *dst, const me_pairwise_sum_state *src) {
+    if (!dst || !src || !pairwise_float(dst->dtype) || dst->dtype != src->dtype || dst->used != 0) {
+        return ME_PAIRWISE_SUM_ERR_INVALID_ARG;
+    }
+    if (src->occupied) {
+        size_t top = 0;
+        for (size_t bit = src->occupied >> 1; bit; bit >>= 1) {
+            top++;
+        }
+        size_t align = (size_t)1 << top;
+        if ((dst->leaves & (align - 1)) != 0 || src->leaves > SIZE_MAX - dst->leaves) {
+            return ME_PAIRWISE_SUM_ERR_INVALID_ARG;
+        }
+        for (size_t lvl = top + 1; lvl-- > 0;) {
+            if (!(src->occupied & ((size_t)1 << lvl))) continue;
+            size_t delta = (size_t)1 << lvl;
+            if (dst->dtype == ME_FLOAT64) {
+                double value;
+                memcpy(&value, &src->tree[lvl], sizeof(value));
+                pairwise_push_f64_level(dst, value, lvl, delta);
+            }
+            else {
+                float value;
+                memcpy(&value, &src->tree[lvl], sizeof(value));
+                pairwise_push_f32_level(dst, value, lvl, delta);
+            }
+        }
+    }
+    if (src->used) {
+        dst->lanes = src->lanes;
+        dst->used = src->used;
+    }
+    return ME_PAIRWISE_SUM_SUCCESS;
+}
+
 int me_pairwise_sum_finish(me_pairwise_sum_state *s, void *output) {
     if (!s || !pairwise_float(s->dtype) || !output) return ME_PAIRWISE_SUM_ERR_INVALID_ARG;
     memset(output, 0, pairwise_width(s->dtype));
