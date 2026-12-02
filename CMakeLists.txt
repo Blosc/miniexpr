@@ -245,46 +245,6 @@ if(MINIEXPR_INSTALL_CORE)
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 endif()
 
-if(MINIEXPR_BUILD_ARTIFACT)
-  if(NOT MINIEXPR_DEFAULT_LIB)
-    message(FATAL_ERROR "Artifact support requires a shared or static miniexpr library")
-  endif()
-  add_library(miniexpr_artifact STATIC src/dsl_artifact.c src/dsl_array.c src/dsl_graph.c
-    src/dsl_graph_text.c "${yyjson_SOURCE_DIR}/src/yyjson.c")
-  add_library(miniexpr::artifact ALIAS miniexpr_artifact)
-  set_target_properties(miniexpr_artifact PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    EXPORT_NAME artifact)
-  target_compile_features(miniexpr_artifact PUBLIC c_std_11)
-  target_include_directories(miniexpr_artifact PUBLIC
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
-    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-  target_include_directories(miniexpr_artifact PRIVATE "${yyjson_SOURCE_DIR}/src")
-  target_compile_definitions(miniexpr_artifact PRIVATE
-    YYJSON_DISABLE_UTILS=1 YYJSON_DISABLE_FILE=1
-    YYJSON_DISABLE_NON_STANDARD=1)
-  target_link_libraries(miniexpr_artifact PUBLIC ${MINIEXPR_DEFAULT_LIB})
-  if(NOT WIN32)
-    # The adapter and its consumers use fenv/libm directly, not just through miniexpr.
-    target_link_libraries(miniexpr_artifact PUBLIC m)
-  endif()
-  install(FILES "${yyjson_SOURCE_DIR}/LICENSE"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/miniexpr/licenses" RENAME LICENSE-YYJSON)
-  # Standalone distribution only: embedding hosts own their install layout.
-  if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND MINIEXPR_INSTALL_CORE)
-    install(TARGETS miniexpr_artifact
-      EXPORT miniexprTargets
-      ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-      LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-      RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    install(FILES src/miniexpr_artifact.h src/miniexpr_graph.h
-      DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-    install(FILES doc/native-graph-1.schema.json doc/native-staged-graph-1.schema.json
-      doc/native-graphs-1.md doc/native-stages-1.md
-      DESTINATION "${CMAKE_INSTALL_DATADIR}/miniexpr/graphs")
-  endif()
-endif()
-
 if(MINIEXPR_INSTALL_CORE AND MINIEXPR_DEFAULT_LIB)
   install(EXPORT miniexprTargets
     FILE miniexprTargets.cmake
@@ -304,21 +264,7 @@ if(MINIEXPR_INSTALL_CORE AND MINIEXPR_DEFAULT_LIB)
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/miniexpr")
 endif()
 
-function(miniexpr_graph_fault_allocators target_name)
-  if(WIN32)
-    target_compile_options(${target_name} PRIVATE "/FI${PROJECT_SOURCE_DIR}/tests/graph/allocator.h")
-  else()
-    target_compile_options(${target_name} PRIVATE -include "${PROJECT_SOURCE_DIR}/tests/graph/allocator.h")
-  endif()
-endfunction()
-
 if(MINIEXPR_BUILD_TESTS)
-  if(MINIEXPR_BUILD_ARTIFACT)
-    # A separate test-only copy covers compiler allocations without changing the
-    # public allocator ABI or injecting failures into unrelated test executables.
-    miniexpr_add_library_target(miniexpr_graph_fault STATIC)
-    miniexpr_graph_fault_allocators(miniexpr_graph_fault)
-  endif()
   enable_testing()
   add_subdirectory(tests)
 endif()

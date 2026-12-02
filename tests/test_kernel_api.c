@@ -28,9 +28,6 @@
 #else
 #include <windows.h>
 #endif
-#ifdef ME_TEST_HAS_ARTIFACT
-#include "miniexpr_artifact.h"
-#endif
 
 static me_kernel *prepare(const char *version, const char *source, me_signature *sig) {
     me_kernel *kernel = NULL;
@@ -429,27 +426,6 @@ static void captures_and_ramp(void) {
     block.extent = extent;
     assert(me_eval_block(kernel, NULL, 0, (me_mut_buffer){out, sizeof(out)}, &block, NULL, NULL) == ME_SUCCESS);
     assert(out[0] == 6.25f && out[1] == 6.75f && out[2] == 7.25f);
-#ifdef ME_TEST_HAS_ARTIFACT
-    /* Golden v1 import and direct preparation use the same numerical path. */
-    const char *json =
-        "{\"schema_version\":\"0.1\",\"language\":{\"name\":\"menudet\",\"version\":\"0.1\"},"
-        "\"requires\":[\"numeric\",\"nd-context\"],"
-        "\"source\":\"def ramp():\\n    return 1.25 + _flat_idx * 0.5\\n\","
-        "\"entry_point\":\"ramp\",\"inputs\":[],\"constants\":[],"
-        "\"output\":{\"dtype\":\"float32\",\"contract\":\"elementwise\"},"
-        "\"context\":{\"ndim\":1},\"semantics\":{\"fp\":\"strict\","
-        "\"numeric\":\"numpy-2.5\",\"casting\":\"unsafe\"}}";
-    me_artifact *artifact = NULL;
-    assert(me_artifact_load(json, strlen(json), ME_JIT_OFF, &artifact, NULL) == ME_ARTIFACT_SUCCESS);
-    float reference[3] = {0};
-    me_artifact_eval_descriptor d = {
-        .struct_size = sizeof(d), .version = ME_ARTIFACT_EVAL_DESCRIPTOR_VERSION,
-        .nitems = 3, .output_capacity = sizeof(reference), .ndim = 1,
-        .logical_shape = shape, .block_origin = origin, .block_extent = extent};
-    assert(me_artifact_eval_ex(artifact, NULL, 0, reference, &d, NULL) == ME_ARTIFACT_SUCCESS);
-    assert(!memcmp(out, reference, sizeof(out)));
-    me_artifact_free(artifact);
-#endif
     me_kernel_free(kernel);
 
     me_input_spec input = {"x", ME_FLOAT32, 0};
@@ -800,31 +776,6 @@ static void rejected_jit_contracts(void) {
     source = "# me:compiler=cc\ndef reject_flow(x):\n    if x > 0:\n        return x\n    return -x\n";
     assert(me_prepare_menudet("0.1", source, &sig, &options, &kernel, &error) == ME_ERR_SIGNATURE);
     assert(!kernel && strstr(error.message, "forbidden Menudet feature"));
-#ifdef ME_TEST_HAS_ARTIFACT
-    /* The fixed v1 reader must reject the same contracts before backend/cache
-     * activity; the compiler-invocation probe exercises both entry routes. */
-    for (int contract = 0; contract < 3; contract++) {
-        char json[1024];
-        snprintf(json, sizeof(json),
-            "{\"schema_version\":\"0.1\",\"language\":{\"name\":\"menudet\",\"version\":\"0.1\"},"
-            "\"requires\":[\"numeric\"],\"source\":\"# me:compiler=cc\\ndef reject_json(x):\\n    return x + 1\\n\","
-            "\"entry_point\":\"reject_json\",\"inputs\":[{\"name\":\"x\",\"dtype\":\"float64\"}],"
-            "\"constants\":[],\"output\":{\"dtype\":\"%s\",\"contract\":\"%s\"},\"context\":{\"ndim\":0},"
-            "\"semantics\":{\"numeric\":\"numpy-2.5\",\"casting\":\"%s\"}}",
-            contract ? "float64" : "bool", contract == 1 ? "block_scalar" : "elementwise",
-            contract ? "unsafe" : "safe");
-        me_artifact *artifact = NULL;
-        if (contract == 2) {
-            assert(me_artifact_load(json, strlen(json), ME_JIT_OFF, &artifact, NULL) == ME_ARTIFACT_SUCCESS);
-            assert(artifact && !me_artifact_has_jit(artifact));
-            me_artifact_free(artifact);
-        }
-        else {
-            assert(me_artifact_load(json, strlen(json), ME_JIT_ON, &artifact, NULL) == ME_ARTIFACT_ERR_BINDING);
-            assert(!artifact);
-        }
-    }
-#endif
 }
 
 static void menudet_feature_options(void) {
@@ -1167,77 +1118,6 @@ static void formula_accuracy(void) {
     me_kernel_free(kernel);
 }
 
-#ifdef ME_TEST_HAS_ARTIFACT
-static void direct_scheduler_adapter(void) {
-    me_input_spec input = {"x", ME_FLOAT32, 0};
-    double gain = 2;
-    me_capture capture = {{"gain", ME_FLOAT64, 0}, &gain, ME_CAPTURE_WEAK};
-    me_signature sig = ME_SIGNATURE_INITIALIZER;
-    sig.inputs = &input;
-    sig.ninputs = sig.ncaptures = 1;
-    sig.captures = &capture;
-    me_artifact *artifact = NULL;
-    me_artifact_error error;
-    const char *source = "def k(x: float32, gain) -> float64:\n    return x * gain\n";
-    assert(me_artifact_prepare_menudet("0.2", source, &sig, ME_JIT_OFF,
-        NULL, &artifact, &error) == ME_ARTIFACT_SUCCESS);
-    gain = 999;
-    assert(me_artifact_input_dtype(artifact, 0) == ME_FLOAT32);
-    assert(me_artifact_output_dtype(artifact) == ME_FLOAT64);
-    assert(me_artifact_inferred_dtype(artifact) == ME_FLOAT32);
-    assert(me_artifact_capabilities(artifact) == ME_ARTIFACT_CAP_NUMERIC);
-    assert(!strcmp(me_artifact_source(artifact), source));
-    float x[] = {1, 2, 3};
-    double output[3];
-    me_artifact_buffer buffer = {"x", ME_FLOAT32, sizeof(float), x, sizeof(x)};
-    me_artifact_eval_descriptor d = {
-        .struct_size = sizeof(d), .version = ME_ARTIFACT_EVAL_DESCRIPTOR_VERSION,
-        .nitems = 3, .output_capacity = sizeof(output)};
-    assert(me_artifact_eval_ex(artifact, &buffer, 1, output, &d, &error) == ME_ARTIFACT_SUCCESS);
-    assert(output[0] == 2 && output[1] == 4 && output[2] == 6);
-    me_artifact_free(artifact);
-    assert(me_artifact_prepare_menudet("0.1", source, &sig, ME_JIT_OFF,
-        NULL, &artifact, &error) == ME_ARTIFACT_ERR_SOURCE && !artifact);
-    input.dtype = ME_FLOAT64;
-    assert(me_artifact_prepare_menudet("0.2", source, &sig, ME_JIT_OFF,
-        NULL, &artifact, &error) == ME_ARTIFACT_ERR_BINDING && !artifact);
-    char prefix[] = {'x', 'y'};
-    capture = (me_capture){{"prefix", ME_BYTES, sizeof(prefix)}, prefix, ME_CAPTURE_TYPED};
-    sig = (me_signature)ME_SIGNATURE_INITIALIZER;
-    sig.captures = &capture;
-    sig.ncaptures = 1;
-    assert(me_artifact_prepare_menudet("0.2", "def k(prefix):\n    return prefix\n",
-        &sig, ME_JIT_OFF, NULL, &artifact, &error) == ME_ARTIFACT_SUCCESS);
-    prefix[0] = 'z';
-    char strings[4];
-    d.nitems = 2;
-    d.output_capacity = sizeof(strings);
-    assert(me_artifact_eval_ex(artifact, NULL, 0, strings, &d, &error) == ME_ARTIFACT_SUCCESS);
-    assert(!memcmp(strings, "xyxy", sizeof(strings)));
-    assert(me_artifact_capabilities(artifact) == (ME_ARTIFACT_CAP_NUMERIC | ME_ARTIFACT_CAP_FIXED_STRINGS));
-    me_artifact_free(artifact);
-
-    sig = (me_signature)ME_SIGNATURE_INITIALIZER;
-    sig.inputs = &input;
-    sig.ninputs = 1;
-    sig.context_ndim = 1;
-    static const struct { const char *source; unsigned capabilities; } cases[] = {
-        {"def k(x):\n    return x\n", ME_ARTIFACT_CAP_NUMERIC},
-        {"def k(x):\n    return x + _flat_idx\n", ME_ARTIFACT_CAP_NUMERIC | ME_ARTIFACT_CAP_ND_CONTEXT},
-        {"def k(x):\n    return block_sum(x)\n", ME_ARTIFACT_CAP_NUMERIC | ME_ARTIFACT_CAP_BLOCK_REDUCTIONS},
-        {"def k(x):\n    if x > 0:\n        return x\n    return -x\n",
-            ME_ARTIFACT_CAP_NUMERIC | ME_ARTIFACT_CAP_CONTROL_FLOW},
-        {"# me:math=system\ndef k(x):\n    return x\n",
-            ME_ARTIFACT_CAP_NUMERIC | ME_ARTIFACT_CAP_FLEXIBLE_MATH}
-    };
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        assert(me_artifact_prepare_menudet("0.2", cases[i].source, &sig, ME_JIT_OFF,
-            NULL, &artifact, &error) == ME_ARTIFACT_SUCCESS);
-        assert(me_artifact_capabilities(artifact) == cases[i].capabilities);
-        me_artifact_free(artifact);
-    }
-}
-#endif
 #ifdef TEST_THREADS
 static void *worker(void *arg) {
     const me_kernel *kernel = arg;
@@ -1463,9 +1343,6 @@ int main(int argc, char **argv) {
     formula_accuracy();
     menudet_feature_options();
     rejected_jit_contracts();
-#ifdef ME_TEST_HAS_ARTIFACT
-    direct_scheduler_adapter();
-#endif
 #ifdef TEST_THREADS
     threads();
 #endif

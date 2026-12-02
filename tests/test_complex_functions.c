@@ -1,9 +1,6 @@
 /* Test complex functions: conj, imag, and real */
 #include "../src/miniexpr.h"
 #include "minctest.h"
-#ifdef ME_TEST_HAS_ARTIFACT
-#include "../src/miniexpr_artifact.h"
-#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -737,84 +734,6 @@ static void test_libm_abi(void) {
             }
         }
     }
-
-    /* Nonfinite specials (double precision). exp/log of complex live in the
-     * portable interpreter; reach their wrappers through the artifact JSON
-     * loader when the artifact adapter is linked. */
-#ifdef ME_TEST_HAS_ARTIFACT
-    {
-        static const double values[][2] = {
-            {INFINITY, 0.0},   /* exp(inf + i0)  = inf + i0       */
-            {-INFINITY, 0.0},  /* exp(-inf + i0) = 0 + i0         */
-            {INFINITY, 0.0},   /* log(inf + i0)  = inf + i0       */
-            {-INFINITY, 0.0},  /* log(-inf + i0) = inf + i * pi   */
-            {0.0, 0.0},        /* log(0 + i0)    = -inf + i0      */
-        };
-        const double lr[] = {INFINITY, 0.0, INFINITY, INFINITY, -INFINITY};
-        const double li[] = {0.0, 0.0, 0.0, M_PI, 0.0};
-        const char *sources[] = {
-            "def k(z):\\n    return exp(z)\\n",
-            "def k(z):\\n    return exp(z)\\n",
-            "def k(z):\\n    return log(z)\\n",
-            "def k(z):\\n    return log(z)\\n",
-            "def k(z):\\n    return log(z)\\n",
-        };
-        double z[5][2], out[5][2];
-        const int nspecials = (int)(sizeof(values) / sizeof(*values));
-        size_t count = (size_t)nspecials;
-        int64_t shape = nspecials, origin = 0, extent = nspecials;
-        me_artifact_eval_descriptor descriptor = {
-            .struct_size = sizeof(descriptor), .version = ME_ARTIFACT_EVAL_DESCRIPTOR_VERSION,
-            .nitems = count, .output_capacity = count * sizeof(double complex), .ndim = 1,
-            .logical_shape = &shape, .block_origin = &origin, .block_extent = &extent
-        };
-        for (int i = 0; i < nspecials; i++) {
-            z[i][0] = values[i][0];
-            z[i][1] = values[i][1];
-        }
-        me_artifact_buffer input = {"z", ME_COMPLEX128, sizeof(double complex), z,
-                                    count * sizeof(double complex)};
-        for (int i = 0; i < nspecials; i++) {
-            char json[4096];
-            int n = snprintf(json, sizeof(json),
-                "{\"schema_version\":\"0.1\",\"language\":{\"name\":\"menudet\",\"version\":\"0.1\"},"
-                "\"requires\":[\"numeric\",\"nd-context\"],"
-                "\"source\":\"%s\",\"entry_point\":\"k\","
-                "\"inputs\":[{\"name\":\"z\",\"dtype\":\"complex128\"}],\"constants\":[],"
-                "\"output\":{\"dtype\":\"complex128\",\"contract\":\"elementwise\"},"
-                "\"context\":{\"ndim\":1},"
-                "\"semantics\":{\"fp\":\"strict\",\"numeric\":\"numpy-2.5\",\"casting\":\"unsafe\"}}",
-                sources[i]);
-            if (n <= 0 || (size_t)n >= sizeof(json)) {
-                printf("  FAIL: encoding artifact source\n");
-                tests_failed++;
-                return;
-            }
-            me_artifact *artifact = NULL;
-            me_artifact_error error;
-            /* Interpreter only: the JIT backend rejects complex kernels. */
-            if (me_artifact_load(json, (size_t)n, ME_JIT_OFF, &artifact, &error)) {
-                printf("  FAIL: artifact load: %s\n", error.message);
-                tests_failed++;
-                return;
-            }
-            if (me_artifact_eval_ex(artifact, &input, 1, out, &descriptor, &error)) {
-                printf("  FAIL: artifact eval: %s\n", error.message);
-                tests_failed++;
-                me_artifact_free(artifact);
-                return;
-            }
-            me_artifact_free(artifact);
-            if (!abi_close(lr[i], out[i][0], 1e-9) || !abi_close(li[i], out[i][1], 1e-9)) {
-                printf("  FAIL: nonfinite case %d: expected (%.17g, %.17g), got (%.17g, %.17g)\n",
-                       i, lr[i], li[i], out[i][0], out[i][1]);
-                tests_failed++;
-                return;
-            }
-        }
-    }
-#endif
-
 
     printf("  PASS\n");
 }

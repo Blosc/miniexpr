@@ -17,7 +17,7 @@ if(NOT TARGET miniexpr::core)
   endif()
 endif()
 
-foreach(_component IN ITEMS core artifact)
+foreach(_component IN ITEMS core)
   if(TARGET miniexpr::${_component})
     set(miniexpr_${_component}_FOUND TRUE)
   else()
