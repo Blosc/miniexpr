@@ -336,6 +336,9 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         __m128d v3 = _mm_loadu_pd(blk + 6);
         __m128d unord = _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(v0, v0), _mm_cmpunord_pd(v1, v1)),
                                   _mm_or_pd(_mm_cmpunord_pd(v2, v2), _mm_cmpunord_pd(v3, v3)));
+        if (_mm_movemask_pd(unord) != 0) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
         size_t i = 8;
         if (minimum) {
             for (; i + 8 <= count; i += 8) {
@@ -344,8 +347,11 @@ bool me_extrema_float(me_dtype dtype, const void *values,
                 __m128d x1 = _mm_loadu_pd(blk + 2);
                 __m128d x2 = _mm_loadu_pd(blk + 4);
                 __m128d x3 = _mm_loadu_pd(blk + 6);
-                unord = _mm_or_pd(unord, _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(x0, x0), _mm_cmpunord_pd(x1, x1)),
-                                                   _mm_or_pd(_mm_cmpunord_pd(x2, x2), _mm_cmpunord_pd(x3, x3))));
+                __m128d bu = _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(x0, x0), _mm_cmpunord_pd(x1, x1)),
+                                       _mm_or_pd(_mm_cmpunord_pd(x2, x2), _mm_cmpunord_pd(x3, x3)));
+                if (_mm_movemask_pd(bu) != 0) {
+                    return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+                }
                 v0 = _mm_min_pd(v0, x0);
                 v1 = _mm_min_pd(v1, x1);
                 v2 = _mm_min_pd(v2, x2);
@@ -360,8 +366,11 @@ bool me_extrema_float(me_dtype dtype, const void *values,
                 __m128d x1 = _mm_loadu_pd(blk + 2);
                 __m128d x2 = _mm_loadu_pd(blk + 4);
                 __m128d x3 = _mm_loadu_pd(blk + 6);
-                unord = _mm_or_pd(unord, _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(x0, x0), _mm_cmpunord_pd(x1, x1)),
-                                                   _mm_or_pd(_mm_cmpunord_pd(x2, x2), _mm_cmpunord_pd(x3, x3))));
+                __m128d bu = _mm_or_pd(_mm_or_pd(_mm_cmpunord_pd(x0, x0), _mm_cmpunord_pd(x1, x1)),
+                                       _mm_or_pd(_mm_cmpunord_pd(x2, x2), _mm_cmpunord_pd(x3, x3)));
+                if (_mm_movemask_pd(bu) != 0) {
+                    return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+                }
                 v0 = _mm_max_pd(v0, x0);
                 v1 = _mm_max_pd(v1, x1);
                 v2 = _mm_max_pd(v2, x2);
@@ -371,11 +380,12 @@ bool me_extrema_float(me_dtype dtype, const void *values,
             v0 = _mm_max_sd(v0, _mm_unpackhi_pd(v0, v0));
         }
         double res = _mm_cvtsd_f64(v0);
-        int any_nan = _mm_movemask_pd(unord) != 0;
         for (; i < count; i++) {
             double tail;
             memcpy(&tail, data + i * sizeof(double), sizeof(tail));
-            any_nan |= (tail != tail);
+            if (isnan(tail)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
             if (minimum ? (tail < res) : (tail > res)) {
                 res = tail;
             }
@@ -383,7 +393,7 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
             res = init_val;
         }
-        if (any_nan || res == 0.0) {
+        if (res == 0.0) {
             return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
         }
         *out = 0;
@@ -392,16 +402,19 @@ bool me_extrema_float(me_dtype dtype, const void *values,
 #else
         double acc[8];
         memcpy(acc, data, sizeof(acc));
-        int any_nan = 0;
         for (size_t k = 0; k < 8; k++) {
-            any_nan |= (acc[k] != acc[k]);
+            if (isnan(acc[k])) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
         }
         size_t i = 8;
         for (; i + 8 <= count; i += 8) {
             double blk[8];
             memcpy(blk, data + i * sizeof(double), sizeof(blk));
             for (size_t k = 0; k < 8; k++) {
-                any_nan |= (blk[k] != blk[k]);
+                if (isnan(blk[k])) {
+                    return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+                }
                 if (minimum ? (blk[k] < acc[k]) : (blk[k] > acc[k])) {
                     acc[k] = blk[k];
                 }
@@ -416,7 +429,9 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         for (; i < count; i++) {
             double tail;
             memcpy(&tail, data + i * sizeof(double), sizeof(tail));
-            any_nan |= (tail != tail);
+            if (isnan(tail)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
             if (minimum ? (tail < res) : (tail > res)) {
                 res = tail;
             }
@@ -424,7 +439,7 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
             res = init_val;
         }
-        if (any_nan || res == 0.0) {
+        if (res == 0.0) {
             return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
         }
         *out = 0;
@@ -500,13 +515,19 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         __m128 v0 = _mm_loadu_ps(blk + 0);
         __m128 v1 = _mm_loadu_ps(blk + 4);
         __m128 unord = _mm_or_ps(_mm_cmpunord_ps(v0, v0), _mm_cmpunord_ps(v1, v1));
+        if (_mm_movemask_ps(unord) != 0) {
+            return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+        }
         size_t i = 8;
         if (minimum) {
             for (; i + 8 <= count; i += 8) {
                 memcpy(blk, data + i * sizeof(float), sizeof(blk));
                 __m128 x0 = _mm_loadu_ps(blk + 0);
                 __m128 x1 = _mm_loadu_ps(blk + 4);
-                unord = _mm_or_ps(unord, _mm_or_ps(_mm_cmpunord_ps(x0, x0), _mm_cmpunord_ps(x1, x1)));
+                __m128 bu = _mm_or_ps(_mm_cmpunord_ps(x0, x0), _mm_cmpunord_ps(x1, x1));
+                if (_mm_movemask_ps(bu) != 0) {
+                    return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+                }
                 v0 = _mm_min_ps(v0, x0);
                 v1 = _mm_min_ps(v1, x1);
             }
@@ -518,7 +539,10 @@ bool me_extrema_float(me_dtype dtype, const void *values,
                 memcpy(blk, data + i * sizeof(float), sizeof(blk));
                 __m128 x0 = _mm_loadu_ps(blk + 0);
                 __m128 x1 = _mm_loadu_ps(blk + 4);
-                unord = _mm_or_ps(unord, _mm_or_ps(_mm_cmpunord_ps(x0, x0), _mm_cmpunord_ps(x1, x1)));
+                __m128 bu = _mm_or_ps(_mm_cmpunord_ps(x0, x0), _mm_cmpunord_ps(x1, x1));
+                if (_mm_movemask_ps(bu) != 0) {
+                    return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+                }
                 v0 = _mm_max_ps(v0, x0);
                 v1 = _mm_max_ps(v1, x1);
             }
@@ -527,11 +551,12 @@ bool me_extrema_float(me_dtype dtype, const void *values,
             v0 = _mm_max_ss(v0, _mm_shuffle_ps(v0, v0, 1));
         }
         float res = _mm_cvtss_f32(v0);
-        int any_nan = _mm_movemask_ps(unord) != 0;
         for (; i < count; i++) {
             float tail;
             memcpy(&tail, data + i * sizeof(float), sizeof(tail));
-            any_nan |= (tail != tail);
+            if (isnan(tail)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
             if (minimum ? (tail < res) : (tail > res)) {
                 res = tail;
             }
@@ -539,7 +564,7 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
             res = init_val;
         }
-        if (any_nan || res == 0.0f) {
+        if (res == 0.0f) {
             return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
         }
         *out = 0;
@@ -548,16 +573,19 @@ bool me_extrema_float(me_dtype dtype, const void *values,
 #else
         float acc[8];
         memcpy(acc, data, sizeof(acc));
-        int any_nan = 0;
         for (size_t k = 0; k < 8; k++) {
-            any_nan |= (acc[k] != acc[k]);
+            if (isnan(acc[k])) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
         }
         size_t i = 8;
         for (; i + 8 <= count; i += 8) {
             float blk[8];
             memcpy(blk, data + i * sizeof(float), sizeof(blk));
             for (size_t k = 0; k < 8; k++) {
-                any_nan |= (blk[k] != blk[k]);
+                if (isnan(blk[k])) {
+                    return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+                }
                 if (minimum ? (blk[k] < acc[k]) : (blk[k] > acc[k])) {
                     acc[k] = blk[k];
                 }
@@ -572,7 +600,9 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         for (; i < count; i++) {
             float tail;
             memcpy(&tail, data + i * sizeof(float), sizeof(tail));
-            any_nan |= (tail != tail);
+            if (isnan(tail)) {
+                return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
+            }
             if (minimum ? (tail < res) : (tail > res)) {
                 res = tail;
             }
@@ -580,7 +610,7 @@ bool me_extrema_float(me_dtype dtype, const void *values,
         if (initialized && (minimum ? (init_val < res) : (init_val > res))) {
             res = init_val;
         }
-        if (any_nan || res == 0.0f) {
+        if (res == 0.0f) {
             return extrema_float_scalar(dtype, data, count, initial, initialized, minimum, out);
         }
         *out = 0;

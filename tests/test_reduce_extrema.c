@@ -181,6 +181,24 @@ static void test_simd_spans(void) {
     assert(me_extrema_span(ME_FLOAT32, f, 37, 0, false, false, &out));
     assert((uint32_t)out == nan32_1);
 
+    /* Quiet NaN in an 8+ element SIMD span must preserve payload without raising FE_INVALID. */
+    double qnan_zeros[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    memcpy(&qnan_zeros[3], &nan1, 8);
+    for (int minimum = 0; minimum <= 1; minimum++) {
+        feclearexcept(FE_ALL_EXCEPT);
+        assert(me_extrema_span(ME_FLOAT64, qnan_zeros, 8, 0, false, minimum, &out));
+        assert(out == nan1);
+        assert((fetestexcept(FE_INVALID)) == 0);
+    }
+    float qnan_zeros32[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    memcpy(&qnan_zeros32[5], &nan32_1, 4);
+    for (int minimum = 0; minimum <= 1; minimum++) {
+        feclearexcept(FE_ALL_EXCEPT);
+        assert(me_extrema_span(ME_FLOAT32, qnan_zeros32, 8, 0, false, minimum, &out));
+        assert((uint32_t)out == nan32_1);
+        assert((fetestexcept(FE_INVALID)) == 0);
+    }
+
     /* Unchecked integer sum/prod and truth spans over 37 elements. */
     assert(me_sum_span(ME_INT32, i32, 37, 0, false, &out));
     assert((int64_t)out == 0);

@@ -71,10 +71,10 @@ jobs:
           # runner image can move to a new VS without breaking the build.
           # Visual Studio generators are multi-config; select Release at build time.
           cmake -S . -B build -T ClangCL \
-            -DCMAKE_C_COMPILER=clang-cl -DMINIEXPR_BUILD_ARTIFACT=ON
+            -DCMAKE_C_COMPILER=clang-cl
           grep -Ei '^CMAKE_C_COMPILER:(FILEPATH|STRING|UNINITIALIZED)=.*clang-cl' build/CMakeCache.txt
         else
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DMINIEXPR_BUILD_ARTIFACT=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
         fi
         if [ "$RUNNER_OS" == "Windows" ]; then
           cmake --build build --config Release
@@ -111,7 +111,7 @@ jobs:
         for compiler in "$gcc" "$clang"; do
           backend=$(basename "$compiler")
           ME_DSL_JIT_COMPILER=cc CC="$compiler" ME_DSL_JIT_CACHE_DIR="$PWD/build/jit-cache-$backend" \
-            build/tests/menudet_jit_parity --require-jit $mode
+            build/tests/test_kernel_api --require-jit
         done
 
     - name: Trace DSL JIT backend activity
@@ -128,18 +128,18 @@ jobs:
         fi
         grep -E "jit ir built:|jit runtime (built|skip|hit|stubbed):" build/dsl-jit-trace.log || true
 
-    - name: Install native graph distribution
+    - name: Install native core distribution
       shell: bash
       run: |
-        cmake --install build --config Release --prefix "$PWD/graph-dist"
-        test -f graph-dist/include/miniexpr_graph.h
-        test -f graph-dist/share/miniexpr/graphs/native-staged-graph-1.schema.json
-        git rev-parse HEAD > graph-dist/native-revision.txt
+        cmake --install build --config Release --prefix "$PWD/core-dist"
+        test -f core-dist/include/miniexpr_kernel.h
+        test -f core-dist/include/miniexpr_reduce.h
+        git rev-parse HEAD > core-dist/native-revision.txt
 
     - uses: actions/upload-artifact@v4
       with:
-        name: native-graph-${{ matrix.os }}
-        path: graph-dist
+        name: native-core-${{ matrix.os }}
+        path: core-dist
 
   linux-arm64-jit:
     needs: changes
@@ -152,7 +152,7 @@ jobs:
     - name: Configure (JIT enabled)
       shell: bash
       run: |
-        cmake -S . -B build-arm64-jit -DCMAKE_BUILD_TYPE=Release -DMINIEXPR_ENABLE_TCC_JIT=ON -DMINIEXPR_BUILD_ARTIFACT=ON
+        cmake -S . -B build-arm64-jit -DCMAKE_BUILD_TYPE=Release -DMINIEXPR_ENABLE_TCC_JIT=ON
         grep -E '^MINIEXPR_ENABLE_TCC_JIT:BOOL=ON$' build-arm64-jit/CMakeCache.txt
 
     - name: Build
@@ -176,7 +176,7 @@ jobs:
     - name: Configure (interpreter only)
       shell: bash
       run: |
-        cmake -S . -B build-arm64-interpreter -DCMAKE_BUILD_TYPE=Release -DMINIEXPR_ENABLE_TCC_JIT=OFF -DMINIEXPR_BUILD_ARTIFACT=ON
+        cmake -S . -B build-arm64-interpreter -DCMAKE_BUILD_TYPE=Release -DMINIEXPR_ENABLE_TCC_JIT=OFF
         grep -E '^MINIEXPR_ENABLE_TCC_JIT:BOOL=OFF$' build-arm64-interpreter/CMakeCache.txt
 
     - name: Build
@@ -213,7 +213,7 @@ jobs:
         cmake -S . -B build-win-arm64 -A ARM64 -T ClangCL \
           -DCMAKE_C_COMPILER=clang-cl \
           -DMINIEXPR_BUILD_BUNDLED_LIBTCC=OFF \
-          -DMINIEXPR_ENABLE_TCC_JIT=OFF -DMINIEXPR_BUILD_ARTIFACT=ON
+          -DMINIEXPR_ENABLE_TCC_JIT=OFF
         grep -Ei '^CMAKE_C_COMPILER:(FILEPATH|STRING|UNINITIALIZED)=.*clang-cl' build-win-arm64/CMakeCache.txt
         grep -E '^MINIEXPR_BUILD_BUNDLED_LIBTCC:BOOL=OFF$' build-win-arm64/CMakeCache.txt
         grep -E '^MINIEXPR_ENABLE_TCC_JIT:BOOL=OFF$' build-win-arm64/CMakeCache.txt
@@ -255,7 +255,6 @@ jobs:
           -DCMAKE_CROSSCOMPILING_EMULATOR=node \
           -DMINIEXPR_BUILD_SHARED=OFF \
           -DMINIEXPR_BUILD_STATIC=ON \
-          -DMINIEXPR_BUILD_ARTIFACT=ON \
           -DMINIEXPR_BUILD_BENCH=OFF \
           -DMINIEXPR_BUILD_EXAMPLES=OFF \
           -DMINIEXPR_USE_SLEEF=OFF \
@@ -328,16 +327,16 @@ jobs:
           emcmake cmake -S . -B build-wasm32-standalone -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_CROSSCOMPILING_EMULATOR=node \
             -DMINIEXPR_BUILD_SHARED=OFF -DMINIEXPR_BUILD_STATIC=ON \
-            -DMINIEXPR_BUILD_ARTIFACT=ON -DMINIEXPR_USE_SLEEF=OFF \
+            -DMINIEXPR_USE_SLEEF=OFF \
             -DMINIEXPR_BUILD_BUNDLED_LIBTCC=OFF -DMINIEXPR_ENABLE_TCC_JIT=ON \
             -DMINIEXPR_WASM32_SIDE_MODULE=OFF \
             -DMINIEXPR_BUILD_BENCH=OFF -DMINIEXPR_BUILD_EXAMPLES=OFF
           cmake --build build-wasm32-standalone --parallel 4 --target \
-            test_dsl_jit_menudet_wasm32 test_kernel_api test_grid_api test_pairwise_sum_core
+            test_kernel_api test_grid_api test_pairwise_sum_core
       - name: Qualify standalone JIT and per-call interpreter selection
         run: |
           ctest --test-dir build-wasm32-standalone \
-            -R '^(test_dsl_jit_menudet_wasm32|test_kernel_api|test_grid_api|test_pairwise_sum_core|kernel_api_require_wasm_jit)$' \
+            -R '^(test_kernel_api|test_grid_api|test_pairwise_sum_core|kernel_api_require_wasm_jit)$' \
             --output-on-failure
 
   linux-clang:
@@ -349,7 +348,7 @@ jobs:
       - name: Build all targets with Clang
         run: |
           CC=clang cmake -S . -B build-clang -DCMAKE_BUILD_TYPE=Release \
-            -DMINIEXPR_BUILD_ARTIFACT=ON -DMINIEXPR_USE_SLEEF=OFF \
+            -DMINIEXPR_USE_SLEEF=OFF \
             -DMINIEXPR_BUILD_BUNDLED_LIBTCC=OFF -DMINIEXPR_ENABLE_TCC_JIT=OFF
           cmake --build build-clang --parallel 4
       - name: Test Clang library and host-CC JIT
@@ -366,23 +365,22 @@ jobs:
       - name: Build checked native helpers with sanitizers
         run: |
           CC=clang cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
-            -DMINIEXPR_BUILD_ARTIFACT=ON -DMINIEXPR_BUILD_BUNDLED_LIBTCC=OFF \
+            -DMINIEXPR_BUILD_BUNDLED_LIBTCC=OFF \
             -DMINIEXPR_USE_SLEEF=OFF \
             -DMINIEXPR_ENABLE_TCC_JIT=OFF -DMINIEXPR_BUILD_EXAMPLES=OFF -DMINIEXPR_BUILD_BENCH=OFF \
             '-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
             '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined' \
             '-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined'
-          cmake --build build-asan --target menudet_jit_parity grid_allocation \
-            graph_pairwise graph_compiler_allocation test_dsl_artifact test_grid_api \
+          cmake --build build-asan --target test_grid_api \
             test_kernel_api test_logical_operands test_nd test_pairwise_sum_core \
-            test_dsl_menudet_interp recipe_v2_peer --parallel 4
+            test_reduce_extrema test_dsl_menudet_interp recipe_v2_peer --parallel 4
       - name: Qualify sanitized bridges and interpretation
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           ctest --test-dir build-asan \
-            -R '^(menudet_jit_parity.*|grid_allocation|graph_pairwise|graph_compiler_allocation|test_dsl_artifact|test_grid_api|test_kernel_api|test_logical_operands|test_nd|test_pairwise_sum_core|test_dsl_menudet_interp|recipe_v2_peer)$' \
+            -R '^(test_grid_api|test_kernel_api|test_logical_operands|test_nd|test_pairwise_sum_core|test_reduce_extrema|test_dsl_menudet_interp|recipe_v2_peer)$' \
             --output-on-failure
 
   qualification-evidence:

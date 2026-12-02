@@ -52,7 +52,6 @@ Available scalar reductions: `sum`, `prod`, `min`, `max`, `any`, `all`.
 | `-DMINIEXPR_BUILD_TESTS=ON\|OFF` | `ON` | Build test suite |
 | `-DMINIEXPR_BUILD_EXAMPLES=ON\|OFF` | `ON` | Build example programs |
 | `-DMINIEXPR_BUILD_BENCH=ON\|OFF` | `ON` | Build benchmark executables |
-| `-DMINIEXPR_BUILD_ARTIFACT=ON\|OFF` | `OFF` | Build `miniexpr_artifact` (JSON artifacts & numerical graphs) |
 | `-DMINIEXPR_USE_SLEEF=ON\|OFF` | `ON` | Fetch & enable SLEEF SIMD math acceleration |
 | `-DMINIEXPR_USE_ACCELERATE=ON\|OFF` | `ON` | macOS Accelerate/vForce backend |
 | `-DMINIEXPR_ENABLE_TCC_JIT=ON\|OFF` | `ON` | Enable in-memory TinyCC JIT backend |
@@ -77,19 +76,15 @@ Available scalar reductions: `sum`, `prod`, `min`, `max`, `any`, `all`.
 
 ---
 
-## Native Numerical Graphs & Host Executors
+## Core Kernel, Grid, and Reduction APIs
 
-For query engines and chunked storage frameworks (such as [C-Blosc2](https://github.com/Blosc/c-blosc2)), miniexpr provides an opt-in graph execution engine ([`src/miniexpr_graph.h`](src/miniexpr_graph.h)) enabled with `-DMINIEXPR_BUILD_ARTIFACT=ON`:
+For query engines and chunked storage frameworks (such as [C-Blosc2](https://github.com/Blosc/c-blosc2)), miniexpr provides zero-dependency core C headers ([`src/miniexpr_kernel.h`](src/miniexpr_kernel.h), [`src/miniexpr_grid.h`](src/miniexpr_grid.h), and [`src/miniexpr_reduce.h`](src/miniexpr_reduce.h)):
 
-1. **Declarative Graphs**: Prepares and validates multi-node computational graphs from JSON specifications without invoking Python.
-2. **Specialization**: Binds input ranks, shapes, and strides, performing trailing-axis broadcasting and reduction shape inference.
-3. **Host-Owned Parallelism & Scheduling**:
-   - Analyzes execution graph partitionability to admit lane-local maps for parallel execution.
-   - Dispatches work to host-owned worker threads via a synchronous `fork_join` callback.
-   - Dynamic work queues tile domains (defaulting to 32 Ki elements) and interleave initial memory claims to prevent first-touch memory allocation serialization.
-   - Preserves deterministic error reporting and IEEE floating-point status across workers.
+1. **Compiled Kernels**: Prepares and evaluates typed DSL and expression kernels (`me_prepare_menudet`, `me_kernel_eval`) without JSON or graph runtime dependencies.
+2. **Grid Geometry**: Provides strided N-D block/chunk indexing helpers (`miniexpr_grid.h`).
+3. **Shared Reductions**: Provides deterministic 8-way SIMD/unrolled reductions (`me_pairwise_sum_*`, `me_extrema_span`, `me_truth_span`, `me_moments_span`, `me_sum_span`, `me_prod_span`) with IEEE floating-point status preservation.
 
-For full architectural details, see [doc/native-graphs-1.md](doc/native-graphs-1.md) and [doc/native-execution.md](doc/native-execution.md).
+For full architectural details, see [doc/core-api.md](doc/core-api.md) and [doc/native-reductions.md](doc/native-reductions.md).
 
 ---
 
