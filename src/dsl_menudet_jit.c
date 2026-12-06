@@ -1852,6 +1852,7 @@ typedef enum {
     PJ_ARITH_NODE_VAR,
     PJ_ARITH_NODE_UNIFORM_VAR,
     PJ_ARITH_NODE_UNIFORM_CONVERSION,
+    PJ_ARITH_NODE_INTEGER_WIDEN,
     PJ_ARITH_NODE_LITERAL,
     PJ_ARITH_NODE_UNARY,
     PJ_ARITH_NODE_BINARY,
@@ -1929,6 +1930,26 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 node->var_index = index;
                 node->kind = PJ_ARITH_NODE_UNIFORM_CONVERSION;
                 node->uniform = true;
+                return idx;
+            }
+        }
+    }
+
+    if (pj_integer(dag->dtype) && IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1) {
+        const me_expr *arg = n->parameters[0];
+        if (arg && pj_integer(arg->dtype) && dtype_size(arg->dtype) < dtype_size(dag->dtype) &&
+            (!pj_unsigned(dag->dtype) || pj_unsigned(arg->dtype)) &&
+            TYPE_MASK(arg->type) == ME_VARIABLE && is_synthetic_address(arg->bound)) {
+            int index = (int)((const char *)arg->bound - synthetic_var_addresses);
+            if (index >= 0 && index < p->n_inputs && !p->vars.uniform[index] &&
+                !(arg->flags & ME_EXPR_FLAG_UNIFORM_INPUT)) {
+                int idx = dag->count++;
+                pj_arith_node *node = &dag->nodes[idx];
+                node->expr = n;
+                node->uses = 1;
+                node->temp_slot = node->left = node->right = node->scalar_id = -1;
+                node->var_index = index;
+                node->kind = PJ_ARITH_NODE_INTEGER_WIDEN;
                 return idx;
             }
         }
@@ -2358,6 +2379,14 @@ static bool pj_emit_arith_bridge(const pj_arith_dag *dag, me_dsl_compiled_progra
                 snprintf(dst, sizeof(dst), "(%s *)(out + s)", dag->carrier_type);
             } else {
                 snprintf(dst, sizeof(dst), "pj_tmp%d", node->temp_slot);
+            }
+
+            if (node->kind == PJ_ARITH_NODE_INTEGER_WIDEN) {
+                if (!pj_append(out,
+                    "        if (pj_t->integer_widen(%d, %d, pj_input_%d + s, %s, n)) return -1;\n",
+                    (int)((const me_expr *)node->expr->parameters[0])->dtype,
+                    (int)dag->dtype, node->var_index, dst)) return false;
+                continue;
             }
 
             if (node->kind == PJ_ARITH_NODE_COMPARE) {
@@ -3011,6 +3040,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
         "    void (*ramp_f64)(int64_t, double, double, double *restrict, int);\n"
         "    void (*f32_compare)(const void *, const float *, int, const float *, int, uint8_t *restrict, int);\n"
         "    void (*f64_compare)(const void *, const double *, int, const double *, int, uint8_t *restrict, int);\n"
+        "    int (*integer_widen)(int, int, const void *, void *restrict, int);\n"
         "} me_pj_arith_table;\n"
         "#define PJ_ARITH_ADD 0\n"
         "#define PJ_ARITH_SUB 1\n"

@@ -1,4 +1,5 @@
 #include "dsl_menudet_batch.h"
+#include "miniexpr.h"
 #include "dsl_menudet_powi.h"
 #include <float.h>
 #include <limits.h>
@@ -825,6 +826,36 @@ ME_BATCH_INT_CAST(uint64_t,u64,uint8_t,u8) ME_BATCH_INT_CAST(uint64_t,u64,uint16
 ME_BATCH_INT_CAST(uint64_t,u64,uint32_t,u32)
 #undef ME_BATCH_INT_CAST
 
+/* Only total, value-preserving integer conversions enter the vector JIT bridge. */
+static int batch_integer_widen(int source, int target, const void *input,
+                               void *restrict output, int count) {
+#define WIDEN(FROM, FROM_S, TO, TO_S) \
+    if (source == ME_##FROM && target == ME_##TO) { \
+        dsl_menudet_batch_cast_##FROM_S##_##TO_S(input, output, count); \
+        return 0; \
+    }
+    WIDEN(INT8, i8, INT16, i16)
+    WIDEN(INT8, i8, INT32, i32)
+    WIDEN(INT8, i8, INT64, i64)
+    WIDEN(INT16, i16, INT32, i32)
+    WIDEN(INT16, i16, INT64, i64)
+    WIDEN(INT32, i32, INT64, i64)
+    WIDEN(UINT8, u8, INT16, i16)
+    WIDEN(UINT8, u8, UINT16, u16)
+    WIDEN(UINT8, u8, INT32, i32)
+    WIDEN(UINT8, u8, UINT32, u32)
+    WIDEN(UINT8, u8, INT64, i64)
+    WIDEN(UINT8, u8, UINT64, u64)
+    WIDEN(UINT16, u16, INT32, i32)
+    WIDEN(UINT16, u16, UINT32, u32)
+    WIDEN(UINT16, u16, INT64, i64)
+    WIDEN(UINT16, u16, UINT64, u64)
+    WIDEN(UINT32, u32, INT64, i64)
+    WIDEN(UINT32, u32, UINT64, u64)
+#undef WIDEN
+    return -1;
+}
+
 #define ME_BATCH_COMMON_TABLE_FIELDS \
     .f64_vv = { dsl_menudet_batch_add_f64, dsl_menudet_batch_sub_f64, dsl_menudet_batch_mul_f64, dsl_menudet_batch_div_f64 }, \
     .f64_vs = { dsl_menudet_batch_add_vs_f64, dsl_menudet_batch_sub_vs_f64, dsl_menudet_batch_mul_vs_f64, dsl_menudet_batch_div_vs_f64 }, \
@@ -857,7 +888,8 @@ ME_BATCH_INT_CAST(uint64_t,u64,uint32_t,u32)
     .u64_neg = dsl_menudet_batch_neg_u64, \
     .u64_fill = dsl_menudet_batch_fill_u64, \
     .f32_compare = dsl_menudet_batch_compare_f32, \
-    .f64_compare = dsl_menudet_batch_compare_f64
+    .f64_compare = dsl_menudet_batch_compare_f64, \
+    .integer_widen = batch_integer_widen
 
 static const me_pj_arith_table s_arith_table = {
     ME_BATCH_COMMON_TABLE_FIELDS,

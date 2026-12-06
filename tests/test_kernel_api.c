@@ -599,6 +599,74 @@ static void uniform_integer_float_bridge(bool require_jit, bool tcc) {
     }
 }
 
+static void integer_widen_bridge(bool require_jit, bool tcc) {
+    enum { lanes = 2053 };
+    const me_dtype signed_types[] = {ME_INT8, ME_INT16, ME_INT32};
+    const me_dtype unsigned_types[] = {ME_UINT8, ME_UINT16, ME_UINT32};
+    const me_dtype promoted_types[] = {ME_INT16, ME_INT32, ME_INT64};
+    const char *expressions[] = {"x + y", "(x + x) + y"};
+    for (int kind = 0; kind < 3; kind++) {
+        size_t width = (size_t)1 << kind;
+        union { int64_t align; unsigned char bytes[lanes * 4]; } x, y;
+        for (size_t i = 0; i < lanes; i++) {
+            uint32_t u = i % 3 == 0 ? UINT32_MAX : (uint32_t)i;
+            int32_t v = i % 3 == 0 ? INT32_MIN : i % 3 == 1 ? INT32_MAX : -(int32_t)i;
+            if (kind == 0) {
+                int8_t a = (int8_t)v; uint8_t b = (uint8_t)u;
+                memcpy(x.bytes + i * width, &a, width); memcpy(y.bytes + i * width, &b, width);
+            } else if (kind == 1) {
+                int16_t a = (int16_t)v; uint16_t b = (uint16_t)u;
+                memcpy(x.bytes + i * width, &a, width); memcpy(y.bytes + i * width, &b, width);
+            } else {
+                memcpy(x.bytes + i * width, &v, width); memcpy(y.bytes + i * width, &u, width);
+            }
+        }
+        for (int operation = 0; operation < 2; operation++) {
+            me_input_spec specs[] = {{"x", signed_types[kind], 0}, {"y", unsigned_types[kind], 0}};
+            me_signature sig = ME_SIGNATURE_INITIALIZER;
+            sig.inputs = specs;
+            sig.ninputs = 2;
+            me_prepare_options options = ME_PREPARE_OPTIONS_INITIALIZER;
+            options.execution = require_jit ? ME_EXEC_REQUIRE_JIT : ME_EXEC_PREFER_JIT;
+            options.jit_compiler = tcc ? ME_COMPILER_TCC : ME_COMPILER_CC;
+            me_kernel *kernel = NULL;
+            me_error error;
+            char source[128];
+            snprintf(source, sizeof(source), "def k(x, y):\n    return %s\n", expressions[operation]);
+            assert(me_prepare_menudet("0.2", source, &sig, &options, &kernel, &error) == ME_SUCCESS);
+            me_kernel_info info = ME_KERNEL_INFO_INITIALIZER;
+            assert(me_describe(kernel, &info) == ME_SUCCESS && info.output_dtype == promoted_types[kind]);
+            me_buffer buffers[] = {{x.bytes, lanes * width}, {y.bytes, lanes * width}};
+            union { int64_t align; unsigned char bytes[lanes * 8]; } actual, expected;
+            uint8_t mask[lanes];
+            for (int masked = 0; masked < 3; masked++) {
+                for (int i = 0; i < lanes; i++) mask[i] = masked == 1 ? i % 3 != 0 : 0;
+                memset(&actual, 0x55, sizeof(actual));
+                memset(&expected, 0x55, sizeof(expected));
+                me_block block = ME_BLOCK_INITIALIZER;
+                block.nitems = lanes;
+                block.valid_mask = masked ? mask : NULL;
+                block.valid_mask_capacity = masked ? sizeof(mask) : 0;
+                me_execution_backend backend = ME_BACKEND_NONE;
+                assert(me_eval_block_backend(kernel, buffers, 2,
+                    (me_mut_buffer){actual.bytes, lanes * 2 * width}, &block, NULL, &backend, &error) == ME_SUCCESS);
+                assert(!require_jit || backend == ME_BACKEND_JIT || masked == 2);
+                me_run_options run = ME_RUN_OPTIONS_INITIALIZER;
+                run.execution = ME_RUN_INTERPRET;
+                assert(me_eval_block(kernel, buffers, 2,
+                    (me_mut_buffer){expected.bytes, lanes * 2 * width}, &block, &run, &error) == ME_SUCCESS);
+                assert(!memcmp(actual.bytes, expected.bytes, lanes * 2 * width));
+            }
+#ifndef __EMSCRIPTEN__
+            if (tcc && me_kernel_has_jit(kernel) && !getenv("ME_DSL_JIT_ARITH_BRIDGE")) {
+                assert((strstr(kernel->program->jit_c_source, "pj_t->integer_widen(") != NULL) == !operation);
+            }
+#endif
+            me_kernel_free(kernel);
+        }
+    }
+}
+
 static void execution_options(bool require_jit, bool tcc) {
     me_input_spec input = {"x", ME_FLOAT32, 0};
     me_signature sig = ME_SIGNATURE_INITIALIZER;
@@ -1337,6 +1405,7 @@ int main(int argc, char **argv) {
     bool tcc = argc > 1 && !strcmp(argv[1], "--require-tcc");
     execution_options(tcc || (argc > 1 && !strcmp(argv[1], "--require-jit")), tcc);
     uniform_integer_float_bridge(tcc || (argc > 1 && !strcmp(argv[1], "--require-jit")), tcc);
+    integer_widen_bridge(tcc || (argc > 1 && !strcmp(argv[1], "--require-jit")), tcc);
     signature_errors();
     descriptor_prefixes();
     me_test_kernel_v1_caller(receive_v1_descriptors);

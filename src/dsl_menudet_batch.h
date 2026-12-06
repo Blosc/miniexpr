@@ -6,7 +6,7 @@
 #define restrict __restrict
 #endif
 
-#define ME_DSL_MENUDET_JIT_ARITH_ABI_VERSION 2
+#define ME_DSL_MENUDET_JIT_ARITH_ABI_VERSION 3
 
 typedef struct me_pj_arith_table {
     void (*f64_vv[4])(const double *, const double *, double *restrict, int);
@@ -50,6 +50,7 @@ typedef struct me_pj_arith_table {
     void (*ramp_f64)(int64_t, double, double, double *restrict, int);
     void (*f32_compare)(const void *, const float *, int, const float *, int, uint8_t *restrict, int);
     void (*f64_compare)(const void *, const double *, int, const double *, int, uint8_t *restrict, int);
+    int (*integer_widen)(int, int, const void *, void *restrict, int);
 } me_pj_arith_table;
 
 const me_pj_arith_table *dsl_menudet_batch_arith_table(void);
