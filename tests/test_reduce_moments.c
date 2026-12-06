@@ -41,6 +41,12 @@ static void test_partition(me_dtype dtype) {
             assert(me_moments_finish(state, ddof, true, &result));
             assert(fabs(result - sqrt(expected)) < 1e-8);
         }
+        unsigned flags = 0;
+        assert(me_moments_finish_signed(state, state[0], false, &result, &flags));
+        assert(isinf(result) && flags == ME_FP_DIVIDE);
+        flags = 0;
+        assert(me_moments_finish_signed(state, state[0] + 1, true, &result, &flags));
+        assert(isnan(result) && flags == ME_FP_INVALID);
         assert(!me_moments_finish(state, 259, false, &result));
         assert(!me_moments_finish(state, NAN, false, &result));
         double reverse[4] = {0};

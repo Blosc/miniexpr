@@ -263,6 +263,20 @@ static inline bool me_moments_finish(const double state[4], double ddof,
     return true;
 }
 
+#define ME_MOMENTS_SIGNED_DENOMINATOR_API 1
+/* Public NumPy-style diagnostics for the degree-of-freedom correction and square root. */
+static inline bool me_moments_finish_signed(const double state[4], double ddof,
+    bool standard_deviation, double *out, unsigned *flags) {
+    if (!isfinite(ddof) || state[0] <= 0) return false;
+    double divisor = state[0] - ddof;
+    double variance = state[3] / divisor;
+    if (divisor == 0 && isfinite(state[3]))
+        *flags |= state[3] == 0 ? ME_FP_INVALID : ME_FP_DIVIDE;
+    if (standard_deviation && variance < 0) *flags |= ME_FP_INVALID;
+    *out = standard_deviation ? sqrt(variance) : variance;
+    return true;
+}
+
 typedef struct {
     uint64_t value;
     int64_t index;
