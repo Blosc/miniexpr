@@ -1217,10 +1217,24 @@ ME_VFORCE_BINARY_F32(vec_remainder_f32_accelerate, vvremainderf)
 ME_VFORCE_BINARY_F32(vec_nextafter_f32_accelerate, vvnextafterf)
 
 static void vec_pow_accelerate(const double* a, const double* b, double* out, int n) {
+    /* vForce can raise invalid/divide for nonpositive bases with valid integer powers. */
+    for (int i = 0; i < n; i++) {
+        if (a[i] <= 0) {
+            vec_pow_scalar(a, b, out, n);
+            return;
+        }
+    }
     vvpow(out, b, a, &n);
 }
 
 static void vec_pow_f32_accelerate(const float* a, const float* b, float* out, int n) {
+    /* vForce can raise invalid/divide for nonpositive bases with valid integer powers. */
+    for (int i = 0; i < n; i++) {
+        if (a[i] <= 0) {
+            vec_pow_f32_scalar(a, b, out, n);
+            return;
+        }
+    }
     vvpowf(out, b, a, &n);
 }
 

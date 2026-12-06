@@ -3,6 +3,9 @@
  */
 #include <math.h>
 #include <float.h>
+#ifdef __APPLE__
+#include <fenv.h>
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1912,6 +1915,19 @@ int main(void) {
     int failures = 0;
     const int n = 1024;
 
+#ifdef __APPLE__
+    me_math_dispatch dispatch;
+    if (me_math_dispatch_init(&dispatch, ME_DSL_MATH_ACCELERATE, ME_DSL_ULP_OMIT)) {
+        float bases[] = {-2, 0, 0.5f, 1}, powers[] = {3, 3, 3, 3}, result[4];
+        feclearexcept(FE_ALL_EXCEPT);
+        dispatch.binary_f32[ME_MATHOP_POW](bases, powers, result, 4);
+        failures += result[0] != -8 || result[1] != 0 || fetestexcept(FE_INVALID | FE_DIVBYZERO);
+        powers[1] = -1;
+        dispatch.binary_f32[ME_MATHOP_POW](bases, powers, result, 4);
+        failures += !isinf(result[1]) || !fetestexcept(FE_DIVBYZERO);
+        feclearexcept(FE_ALL_EXCEPT);
+    }
+#endif
     failures += test_simd_init();
     failures += test_simd_auto_backend_selection();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__EMSCRIPTEN__)
