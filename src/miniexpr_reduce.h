@@ -67,6 +67,16 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
 #define ME_REDUCE_STORE_SCALAR_API 1
 bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
 
+/* Inclusive sum/product of contiguous real values in accumulator dtype. The caller
+ * validates span extents and supplies a signed output byte stride; exact contiguous
+ * in-place operation is supported. seed_first copies the first lane unchanged.
+ * Otherwise carry continues a previous span (or starts with me_reduce_identity).
+ * Floating carry uses native bytes; integer carry holds the accumulator's low bits.
+ * An empty span leaves carry unchanged. The caller owns the FP environment. */
+#define ME_SCAN_SPAN_API 1
+bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
+                  bool seed_first, uint64_t *state, void *output, int64_t stride);
+
 enum {
     ME_PAIRWISE_SUM_SUCCESS = 0,
     ME_PAIRWISE_SUM_ERR_INVALID_ARG = -4

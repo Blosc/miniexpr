@@ -756,3 +756,51 @@ bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out) {
     memcpy(out, (const unsigned char *)&value + offset, width);
     return true;
 }
+
+bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
+                  bool seed_first, uint64_t *state, void *output, int64_t stride) {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    if (!me_extrema_itemsize(dtype) || !state || (count && (!values || !output))) {
+        return false;
+    }
+    if (!count) {
+        return true;
+    }
+    const unsigned char *src = values;
+    unsigned char *dst = output;
+#define SCAN_LOOP(T, UPDATE, SAVE) do { \
+    T acc; \
+    if (seed_first) { \
+        memcpy(&acc, src, sizeof(acc)); \
+        memcpy(dst, &acc, sizeof(acc)); \
+    } else { \
+        me_reduce_store_scalar(dtype, *state, &acc); \
+    } \
+    for (size_t i = seed_first ? 1 : 0; i < count; i++) { \
+        T value; \
+        memcpy(&value, src + i * sizeof(T), sizeof(T)); \
+        acc = (UPDATE); \
+        memcpy(dst + (int64_t)i * stride, &acc, sizeof(acc)); \
+    } \
+    SAVE; \
+} while (0)
+#define SCAN_INTEGER(T) SCAN_LOOP(T, (T)(product ? (uint64_t)acc * value : (uint64_t)acc + value), *state = acc)
+#define SCAN_FLOAT(T) SCAN_LOOP(T, product ? acc * value : acc + value, \
+                                do { *state = 0; memcpy(state, &acc, sizeof(acc)); } while (0))
+    switch (dtype) {
+        case ME_BOOL: SCAN_LOOP(uint8_t, product ? (acc && value) : (acc || value), *state = !!acc); break;
+        case ME_INT8: case ME_UINT8: SCAN_INTEGER(uint8_t); break;
+        case ME_INT16: case ME_UINT16: SCAN_INTEGER(uint16_t); break;
+        case ME_INT32: case ME_UINT32: SCAN_INTEGER(uint32_t); break;
+        case ME_INT64: case ME_UINT64: SCAN_INTEGER(uint64_t); break;
+        case ME_FLOAT32: SCAN_FLOAT(float); break;
+        case ME_FLOAT64: SCAN_FLOAT(double); break;
+        default: return false;
+    }
+#undef SCAN_FLOAT
+#undef SCAN_INTEGER
+#undef SCAN_LOOP
+    return true;
+}
