@@ -1919,7 +1919,10 @@ int main(void) {
         double powers[8] = {2, 2, 2, 2, 2, 2, 2, 2}, result[8];
         feclearexcept(FE_ALL_EXCEPT);
         sleef.binary_f64[ME_MATHOP_POW](base, powers, result, 8);
-        failures += result[0] != 0 || result[1] != 0.25 || fetestexcept(FE_OVERFLOW | FE_INVALID | FE_DIVBYZERO);
+        failures += result[0] != 0 || result[1] != 0.25;
+#if defined(FE_OVERFLOW) && defined(FE_INVALID) && defined(FE_DIVBYZERO)
+        failures += fetestexcept(FE_OVERFLOW | FE_INVALID | FE_DIVBYZERO) != 0;
+#endif
         feclearexcept(FE_ALL_EXCEPT);
     }
 #ifdef __APPLE__
