@@ -56,6 +56,27 @@ static me_kernel_info describe(me_kernel *kernel) {
     return info;
 }
 
+static void integer_predicate_tiles(void) {
+    me_input_spec inputs[] = {{"x", ME_INT64, 0}, {"y", ME_UINT32, 0}};
+    me_signature sig = ME_SIGNATURE_INITIALIZER;
+    sig.inputs = inputs;
+    sig.ninputs = 2;
+    me_kernel *kernel = prepare("0.2", "def k(x, y):\n    return (x >= y) & (x != y)\n", &sig);
+    int64_t x[263];
+    uint32_t y[263];
+    uint8_t out[263];
+    for (int i = 0; i < 263; i++) {
+        y[i] = UINT32_MAX - i;
+        x[i] = i % 3 == 0 ? INT64_MIN : i % 3 == 1 ? y[i] : INT64_MAX;
+    }
+    me_buffer spans[] = {{x, sizeof(x)}, {y, sizeof(y)}};
+    me_block block = ME_BLOCK_INITIALIZER;
+    block.nitems = 263;
+    assert(me_eval_block(kernel, spans, 2, (me_mut_buffer){out, sizeof(out)}, &block, NULL, NULL) == ME_SUCCESS);
+    for (int i = 0; i < 263; i++) assert(out[i] == (x[i] > y[i]));
+    me_kernel_free(kernel);
+}
+
 static void partition_proof(void) {
     assert(!me_kernel_is_partitionable(NULL));
     me_input_spec input = {"x", ME_INT64, 0};
@@ -1348,6 +1369,7 @@ static void public_serial_reducers(void) {
 }
 
 int main(int argc, char **argv) {
+    integer_predicate_tiles();
     partition_proof();
     loop_partition_proof();
     preparation_fp_policy();

@@ -2538,8 +2538,12 @@ static int p_batch_build(p_batch_program *program, const me_expr *n,
         if (comparison) {
             /* Keep the arithmetic/math subtree batched for boolean outputs too.
              * Mixed integer domains and complex ordering retain scalar semantics. */
-            if (arity != 2 || !p_float(left->dtype) ||
-                left->dtype != ((const me_expr *)n->parameters[1])->dtype) return -1;
+            if (arity != 2) return -1;
+            me_dtype right = ((const me_expr *)n->parameters[1])->dtype;
+            if (!(p_float(left->dtype) && left->dtype == right) &&
+                !(p_integer(left->dtype) && p_integer(right) &&
+                  (left->dtype != ME_UINT64 || p_unsigned(right)) &&
+                  (right != ME_UINT64 || p_unsigned(left->dtype)))) return -1;
             instruction.op=P_BATCH_COMPARE;
         } else if (!n->function && arity == 1 && p_numeric(left->dtype) &&
             (is_complex || (floating && !p_complex(left->dtype)) ||
@@ -2905,6 +2909,29 @@ static bool p_batch_eval(const me_expr *expr, p_eval_context *ctx, int nitems,
                 }
                 if (instruction->op == P_BATCH_COMPARE) {
                     me_cmp_kind kind=comparison_kind(n->function);
+                    me_dtype lhs = ((const me_expr *)n->parameters[0])->dtype;
+                    me_dtype rhs = ((const me_expr *)n->parameters[1])->dtype;
+                    if (p_integer(lhs)) {
+                        bool unsigned_domain = p_unsigned(lhs) && p_unsigned(rhs);
+                        me_dtype wide = unsigned_domain ? ME_UINT64 : ME_INT64;
+                        uint64_t a[P_BATCH_LANES], b[P_BATCH_LANES];
+                        p_batch_cast(lhs, wide, left, a, count);
+                        p_batch_cast(rhs, wide, right, b, count);
+                        uint8_t *d = destination;
+                        uint64_t sign = unsigned_domain ? 0 : UINT64_C(1) << 63;
+#define P_INT_COMPARE(OP) for (int j=0; j<count; j++) d[j] = (a[j] ^ sign) OP (b[j] ^ sign);
+                        switch (kind) {
+                            case ME_CMP_EQ: P_INT_COMPARE(==) break;
+                            case ME_CMP_NE: P_INT_COMPARE(!=) break;
+                            case ME_CMP_LT: P_INT_COMPARE(<) break;
+                            case ME_CMP_LE: P_INT_COMPARE(<=) break;
+                            case ME_CMP_GT: P_INT_COMPARE(>) break;
+                            case ME_CMP_GE: P_INT_COMPARE(>=) break;
+                            default: break;
+                        }
+#undef P_INT_COMPARE
+                        continue;
+                    }
                     /* Match p_eval, including float32 widening and unordered NaNs.
                      * Do not replace this with a truth shortcut: both subtrees must
                      * execute even when the predicate is mathematically constant. */
