@@ -84,7 +84,7 @@ bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
  * Otherwise carry continues a previous span (or starts with me_reduce_identity).
  * Floating carry uses native bytes; integer carry holds the accumulator's low bits.
  * An empty span leaves carry unchanged. The caller owns the FP environment. */
-#define ME_SCAN_SPAN_API 3
+#define ME_SCAN_SPAN_API 4
 bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
                   bool seed_first, uint64_t *state, void *output, int64_t stride);
 
@@ -97,6 +97,10 @@ bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t 
 bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size_t count,
                           bool seed_first, uint64_t state[2], void *output, int64_t stride,
                           unsigned contraction);
+
+/* Widen before accumulation. A signaling input sets *cast_invalid (sticky across spans). */
+bool me_scan_span_c64_to_c128(bool product, const void *values, size_t count, bool seed_first,
+                              uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid);
 
 enum {
     ME_PAIRWISE_SUM_SUCCESS = 0,

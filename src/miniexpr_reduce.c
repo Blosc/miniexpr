@@ -888,8 +888,22 @@ bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count
     return true;
 }
 
-bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size_t count,
-                       bool seed_first, uint64_t state[2], void *output, int64_t stride, unsigned contraction) {
+/* Quiet a signaling input before widening so cast and arithmetic diagnostics stay separate. */
+static inline void quiet_scan_pair(float lane[2], bool *cast_invalid) {
+    for (int j = 0; j < 2; j++) {
+        uint32_t bits;
+        memcpy(&bits, lane + j, sizeof(bits));
+        uint32_t magnitude = bits & UINT32_C(0x7fffffff);
+        if (magnitude > UINT32_C(0x7f800000) && magnitude < UINT32_C(0x7fc00000)) {
+            bits |= UINT32_C(0x00400000);
+            memcpy(lane + j, &bits, sizeof(bits));
+            *cast_invalid = true;
+        }
+    }
+}
+
+static bool scan_span_ordered(me_dtype input_dtype, me_dtype dtype, bool product, const void *values, size_t count,
+                       bool seed_first, uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid) {
 #if defined(__clang__)
 #pragma STDC FENV_ACCESS ON
 #pragma STDC FP_CONTRACT OFF
@@ -909,12 +923,16 @@ bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size
         (dest) = first + second; \
     } \
 } while (0)
-#define COMPLEX_SCAN(T, F) do { \
-    T acc[2], lane[2]; \
-    memcpy(acc, seed_first ? src : (const unsigned char *)state, sizeof(acc)); \
-    if (seed_first) memcpy(dst, acc, sizeof(acc)); \
+#define COMPLEX_SCAN(INPUT, T, F, PREPARE) do { \
+    T acc[2]; \
+    INPUT lane[2]; \
+    if (seed_first) { \
+        memcpy(lane, src, sizeof(lane)); PREPARE; \
+        acc[0] = lane[0]; acc[1] = lane[1]; \
+        memcpy(dst, acc, sizeof(acc)); \
+    } else memcpy(acc, state, sizeof(acc)); \
     for (size_t i = seed_first ? 1 : 0; i < count; i++) { \
-        memcpy(lane, src + i * sizeof(lane), sizeof(lane)); \
+        memcpy(lane, src + i * sizeof(lane), sizeof(lane)); PREPARE; \
         if (product) { \
             T re; \
             SCAN_MULTIPLY(T, F, acc[0], lane[0], -acc[1], lane[1], contraction & 3, re); \
@@ -928,11 +946,24 @@ bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size
     } \
     memcpy(state, acc, sizeof(acc)); \
 } while (0)
-    if (dtype == ME_COMPLEX64) COMPLEX_SCAN(float, fmaf);
-    else COMPLEX_SCAN(double, fma);
+    if (dtype == ME_COMPLEX64) COMPLEX_SCAN(float, float, fmaf, (void)0);
+    else if (input_dtype == ME_COMPLEX64) COMPLEX_SCAN(float, double, fma, quiet_scan_pair(lane, cast_invalid));
+    else COMPLEX_SCAN(double, double, fma, (void)0);
 #undef COMPLEX_SCAN
 #undef SCAN_MULTIPLY
     return true;
+}
+
+bool me_scan_span_c64_to_c128(bool product, const void *values, size_t count, bool seed_first,
+                              uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid) {
+    if (!cast_invalid) return false;
+    return scan_span_ordered(ME_COMPLEX64, ME_COMPLEX128, product, values, count, seed_first,
+                             state, output, stride, contraction, cast_invalid);
+}
+
+bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size_t count,
+                          bool seed_first, uint64_t state[2], void *output, int64_t stride, unsigned contraction) {
+    return scan_span_ordered(dtype, dtype, product, values, count, seed_first, state, output, stride, contraction, NULL);
 }
 
 bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t count,
