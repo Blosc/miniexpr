@@ -887,3 +887,46 @@ bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count
 #undef SCAN_LOOP
     return true;
 }
+
+bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t count,
+                       bool seed_first, uint64_t state[2], void *output, int64_t stride) {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#pragma STDC FP_CONTRACT OFF
+#endif
+    if (!reduce_complex(dtype))
+        return me_scan_span(dtype, product, values, count, seed_first, state, output, stride);
+    if (!state || (count && (!values || !output))) return false;
+    if (!count) return true;
+    const unsigned char *src = values;
+    unsigned char *dst = output;
+/* NumPy's arm64 complex accumulate contracts the first product. */
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define SCAN_MADD(F, a, b, c) F(a, b, c)
+#else
+#define SCAN_MADD(F, a, b, c) ((a) * (b) + (c))
+#endif
+#define COMPLEX_SCAN(T, F) do { \
+    T acc[2], lane[2]; \
+    memcpy(acc, seed_first ? src : (const unsigned char *)state, sizeof(acc)); \
+    if (seed_first) memcpy(dst, acc, sizeof(acc)); \
+    for (size_t i = seed_first ? 1 : 0; i < count; i++) { \
+        memcpy(lane, src + i * sizeof(lane), sizeof(lane)); \
+        if (product) { \
+            T re = SCAN_MADD(F, acc[0], lane[0], -(acc[1] * lane[1])); \
+            acc[1] = SCAN_MADD(F, acc[0], lane[1], acc[1] * lane[0]); \
+            acc[0] = re; \
+        } else { \
+            acc[0] += lane[0]; \
+            acc[1] += lane[1]; \
+        } \
+        memcpy(dst + (int64_t)i * stride, acc, sizeof(acc)); \
+    } \
+    memcpy(state, acc, sizeof(acc)); \
+} while (0)
+    if (dtype == ME_COMPLEX64) COMPLEX_SCAN(float, fmaf);
+    else COMPLEX_SCAN(double, fma);
+#undef COMPLEX_SCAN
+#undef SCAN_MADD
+    return true;
+}

@@ -508,6 +508,44 @@ int me_pairwise_sum_update(me_pairwise_sum_state *s, const void *values, size_t 
     return ME_PAIRWISE_SUM_SUCCESS;
 }
 
+bool me_pairwise_sum_complex_update(me_pairwise_sum_state states[2], const void *values,
+                                    const uint8_t *mask, size_t count, size_t *accepted) {
+    if (!states || !accepted || (count && !values) || !pairwise_float(states[0].dtype) ||
+        states[0].dtype != states[1].dtype || count > SIZE_MAX / (2 * pairwise_width(states[0].dtype)))
+        return false;
+    *accepted = 0;
+    for (size_t pos = 0; pos < count;) {
+        size_t n = count - pos;
+        if (n > ME_PAIRWISE_SUM_LEAF_ITEMS) n = ME_PAIRWISE_SUM_LEAF_ITEMS;
+        size_t used = 0;
+#define COMPLEX_FEED(T) do { \
+    T re[ME_PAIRWISE_SUM_LEAF_ITEMS], im[ME_PAIRWISE_SUM_LEAF_ITEMS]; \
+    const uint8_t *src = (const uint8_t *)values + pos * (2 * sizeof(T)); \
+    if (!mask) { \
+        for (size_t i = 0; i < n; i++) { \
+            memcpy(&re[i], src + 2*i*sizeof(T), sizeof(T)); \
+            memcpy(&im[i], src + (2*i+1)*sizeof(T), sizeof(T)); \
+        } \
+        used = n; \
+    } else { \
+        for (size_t i = 0; i < n; i++) { \
+            if (!mask[pos+i]) continue; \
+            memcpy(&re[used], src + 2*i*sizeof(T), sizeof(T)); \
+            memcpy(&im[used], src + (2*i+1)*sizeof(T), sizeof(T)); \
+            used++; \
+        } \
+    } \
+    if (me_pairwise_sum_update(states, re, used) || me_pairwise_sum_update(states+1, im, used)) return false; \
+} while (0)
+        if (states[0].dtype == ME_FLOAT32) COMPLEX_FEED(float);
+        else COMPLEX_FEED(double);
+#undef COMPLEX_FEED
+        *accepted += used;
+        pos += n;
+    }
+    return true;
+}
+
 int me_pairwise_sum_append(me_pairwise_sum_state *s, const void *leaves, size_t count) {
     if (!s || !pairwise_float(s->dtype) || s->used || (count && !leaves)) {
         return ME_PAIRWISE_SUM_ERR_INVALID_ARG;
