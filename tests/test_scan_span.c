@@ -41,6 +41,11 @@ int main(void) {
     const uint32_t signaling[2] = {UINT32_C(0xff800001), 0};
     assert(me_scan_span_c64_to_c128(false, signaling, 1, true, wide, widened, 16, 0, &cast_invalid));
     assert(cast_invalid && isnan(widened[0][0]) && signbit(widened[0][0]));
+    unsigned cast_flags = 0;
+    const double narrow[][2] = {{16777216., 1.}, {1., 0.}, {-16777216., 2.}};
+    assert(me_scan_span_c128_to_c64(false, narrow, 2, true, wide, out+2, -8, 0, &cast_flags));
+    assert(me_scan_span_c128_to_c64(false, narrow+2, 1, false, wide, out, -8, 0, &cast_flags));
+    assert(out[0][0] == 0 && out[0][1] == 3 && !cast_flags);
     const double delta = 0x1p-27;
     double cancel[][2] = {{1 + delta, 1}, {1 - delta, 1}};
     double result[2][2];
@@ -59,5 +64,10 @@ int main(void) {
     assert(me_pairwise_sum_finish(states, &re) == ME_PAIRWISE_SUM_SUCCESS);
     assert(me_pairwise_sum_finish(states + 1, &im) == ME_PAIRWISE_SUM_SUCCESS);
     assert(re == -1 && im == -3);
+    assert(me_pairwise_sum_init(states, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_init(states+1, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);
+    assert(me_pairwise_sum_complex_update_as(states, ME_COMPLEX128, narrow, mask, 3, &accepted));
+    assert(accepted == 2 && !me_pairwise_sum_finish(states, &re) && !me_pairwise_sum_finish(states+1, &im));
+    assert(re == 0 && im == 3);
     return 0;
 }

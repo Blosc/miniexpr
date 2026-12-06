@@ -84,7 +84,7 @@ bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
  * Otherwise carry continues a previous span (or starts with me_reduce_identity).
  * Floating carry uses native bytes; integer carry holds the accumulator's low bits.
  * An empty span leaves carry unchanged. The caller owns the FP environment. */
-#define ME_SCAN_SPAN_API 4
+#define ME_SCAN_SPAN_API 5
 bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
                   bool seed_first, uint64_t *state, void *output, int64_t stride);
 
@@ -101,6 +101,11 @@ bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size
 /* Widen before accumulation. A signaling input sets *cast_invalid (sticky across spans). */
 bool me_scan_span_c64_to_c128(bool product, const void *values, size_t count, bool seed_first,
                               uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid);
+
+/* Narrow input before accumulation, collecting conversion exceptions separately. */
+bool me_scan_span_c128_to_c64(bool product, const void *values, size_t count, bool seed_first,
+                              uint64_t state[2], void *output, int64_t stride, unsigned contraction,
+                              unsigned *cast_flags);
 
 enum {
     ME_PAIRWISE_SUM_SUCCESS = 0,
@@ -122,6 +127,9 @@ int me_pairwise_sum_init(me_pairwise_sum_state *state, me_dtype dtype);
 int me_pairwise_sum_update(me_pairwise_sum_state *state,
     const void *values, size_t count);
 /* Accumulate interleaved components into two same-precision states. */
+bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype source,
+                                       const void *values, const uint8_t *mask, size_t count,
+                                       size_t *accepted);
 bool me_pairwise_sum_complex_update(me_pairwise_sum_state states[2], const void *values,
                                     const uint8_t *mask, size_t count, size_t *accepted);
 int me_pairwise_sum_append(me_pairwise_sum_state *state,

@@ -3,6 +3,7 @@
   License: BSD 3-Clause (see LICENSE.txt)
 **********************************************************************/
 #include "miniexpr_reduce.h"
+#include "miniexpr_kernel.h"
 #include "dsl_menudet_reduce.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -951,6 +952,37 @@ static bool scan_span_ordered(me_dtype input_dtype, me_dtype dtype, bool product
     else COMPLEX_SCAN(double, double, fma, (void)0);
 #undef COMPLEX_SCAN
 #undef SCAN_MULTIPLY
+    return true;
+}
+
+bool me_scan_span_c128_to_c64(bool product, const void *values, size_t count, bool seed_first,
+                              uint64_t state[2], void *output, int64_t stride, unsigned contraction,
+                              unsigned *cast_flags) {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    if (!cast_flags || !state || (count && (!values || !output)) ||
+        contraction > 10 || (contraction & 3) == 3) return false;
+    const unsigned char *src = values;
+    unsigned char *dst = output;
+    for (size_t pos = 0; pos < count;) {
+        float lanes[128][2];
+        size_t n = count - pos < 128 ? count - pos : 128;
+        me_fp_scope scope;
+        me_fp_status status;
+        if (me_fp_scope_begin(&scope, &status, NULL) != ME_SUCCESS) return false;
+        for (size_t j = 0; j < n; j++) {
+            double pair[2];
+            memcpy(pair, src + (pos+j)*sizeof(pair), sizeof(pair));
+            lanes[j][0] = (float)pair[0];
+            lanes[j][1] = (float)pair[1];
+        }
+        if (me_fp_scope_end(&scope, NULL) != ME_SUCCESS) return false;
+        *cast_flags |= status.flags;
+        if (!me_scan_span_ordered(ME_COMPLEX64, product, lanes, n, seed_first && pos == 0,
+                                  state, dst + (int64_t)pos*stride, stride, contraction)) return false;
+        pos += n;
+    }
     return true;
 }
 

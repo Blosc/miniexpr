@@ -546,6 +546,48 @@ bool me_pairwise_sum_complex_update(me_pairwise_sum_state states[2], const void 
     return true;
 }
 
+bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype source,
+                                       const void *values, const uint8_t *mask, size_t count,
+                                       size_t *accepted) {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+    if (!states || !accepted || (count && !values) ||
+        (source != ME_COMPLEX64 && source != ME_COMPLEX128) ||
+        !pairwise_float(states[0].dtype) || states[0].dtype != states[1].dtype) return false;
+    bool widen = source == ME_COMPLEX64;
+    if (states[0].dtype == (widen ? ME_FLOAT32 : ME_FLOAT64))
+        return me_pairwise_sum_complex_update(states, values, mask, count, accepted);
+    size_t width = widen ? 2*sizeof(float) : 2*sizeof(double);
+    if (count > SIZE_MAX / width) return false;
+    *accepted = 0;
+    const uint8_t *src = values;
+    for (size_t pos = 0; pos < count;) {
+        union { float small[128][2]; double wide[128][2]; } converted;
+        size_t used = 0, n = count - pos < 128 ? count - pos : 128;
+        for (size_t j = 0; j < n; j++) {
+            if (mask && !mask[pos+j]) continue;
+            if (widen) {
+                float v[2];
+                memcpy(v, src + (pos+j)*width, sizeof(v));
+                converted.wide[used][0] = v[0];
+                converted.wide[used][1] = v[1];
+            } else {
+                double v[2];
+                memcpy(v, src + (pos+j)*width, sizeof(v));
+                converted.small[used][0] = (float)v[0];
+                converted.small[used][1] = (float)v[1];
+            }
+            used++;
+        }
+        size_t added;
+        if (!me_pairwise_sum_complex_update(states, &converted, NULL, used, &added)) return false;
+        *accepted += added;
+        pos += n;
+    }
+    return true;
+}
+
 int me_pairwise_sum_append(me_pairwise_sum_state *s, const void *leaves, size_t count) {
     if (!s || !pairwise_float(s->dtype) || s->used || (count && !leaves)) {
         return ME_PAIRWISE_SUM_ERR_INVALID_ARG;
