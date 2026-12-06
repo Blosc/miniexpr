@@ -208,6 +208,17 @@ static void test_simd_spans(void) {
     }
 
     /* Unchecked integer sum/prod and truth spans over 37 elements. */
+    double order_values[] = {-0.0, NAN, 0.0, -INFINITY, NAN};
+    int64_t order[] = {4, 3, 2, 1, 0}, work[5], expected_order[] = {3, 2, 0, 4, 1};
+    uint64_t keys[5];
+    assert(me_argsort_refine(ME_FLOAT64, order_values, 5, order, work, keys));
+    assert(!memcmp(order, expected_order, sizeof(order)));
+    uint8_t mask[] = {1, 0, 0xff, 1};
+    int16_t masked_values[] = {-4, 99, 2, 5};
+    size_t selected = 0;
+    out = UINT64_MAX;
+    assert(me_sum_masked_integer_span(ME_INT16, masked_values, mask, 4, &out, &selected));
+    assert(out == 2 && selected == 3);
     assert(me_sum_span(ME_INT32, i32, 37, 0, false, &out));
     assert((int64_t)out == 0);
     assert(me_sum_span(ME_UINT64, u64, 37, 0, false, &out));

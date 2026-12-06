@@ -97,6 +97,89 @@ bool me_sum_span(me_dtype source, const void *values, size_t count,
     return serial_span(source, values, count, initial, checked, false, out);
 }
 
+bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
+                       int64_t *positions, int64_t *scratch, uint64_t *keys) {
+    size_t width = me_extrema_itemsize(dtype);
+    if (!width || (count && (!positions || !scratch || !keys || !values))) return false;
+    bool floating = dtype == ME_FLOAT32 || dtype == ME_FLOAT64;
+    bool signed_int = dtype >= ME_INT8 && dtype <= ME_INT64;
+    uint64_t sign = UINT64_C(1) << (width * 8 - 1);
+    uint64_t mask = sign | (sign - 1);
+    uint64_t infinity = dtype == ME_FLOAT32 ? UINT32_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+    for (size_t i = 0; i < count; i++) {
+        if (positions[i] < 0 || (uint64_t)positions[i] >= count) return false;
+        const unsigned char *src = (const unsigned char *)values + i * width;
+        uint64_t key;
+        switch (width) {
+            case 1: key = *src; break;
+            case 2: { uint16_t u; memcpy(&u, src, 2); key = u; break; }
+            case 4: { uint32_t u; memcpy(&u, src, 4); key = u; break; }
+            case 8: memcpy(&key, src, 8); break;
+            default: return false;
+        }
+        if (floating) {
+            uint64_t magnitude = key & (sign - 1);
+            if (magnitude > infinity) key = mask;
+            else if (!magnitude) key = sign;
+            else key ^= (key & sign) ? mask : sign;
+        } else if (signed_int) key ^= sign;
+        else if (dtype == ME_BOOL) key = key != 0;
+        keys[i] = key;
+    }
+    int64_t *src = positions, *dst = scratch;
+    for (size_t shift = 0; shift < width * 8; shift += 8) {
+        size_t buckets[256] = {0};
+        for (size_t i = 0; i < count; i++) buckets[(keys[i] >> shift) & 255]++;
+        bool uniform = false;
+        size_t start = 0;
+        for (size_t b = 0; b < 256; b++) {
+            size_t n = buckets[b];
+            uniform |= n == count;
+            buckets[b] = start;
+            start += n;
+        }
+        if (uniform) continue;
+        for (size_t i = 0; i < count; i++) {
+            size_t bucket = (keys[src[i]] >> shift) & 255;
+            dst[buckets[bucket]++] = src[i];
+        }
+        int64_t *tmp = src; src = dst; dst = tmp;
+    }
+    if (src != positions) memcpy(positions, src, count * sizeof(*src));
+    return true;
+}
+
+bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_t *mask,
+                                size_t count, uint64_t *sum, size_t *selected) {
+    if (!sum || !selected || (count && (!mask || !values))) return false;
+    const unsigned char *data = values;
+    uint64_t partial = 0;
+    size_t active = 0;
+#define MASKED_SUM(TYPE) do { \
+    for (size_t i = 0; i < count; i++) { \
+        TYPE x; memcpy(&x, data + i * sizeof(x), sizeof(x)); \
+        bool take = mask[i] != 0; \
+        partial += take ? (uint64_t)x : 0; \
+        active += take; \
+    } \
+} while (0)
+    switch (dtype) {
+        case ME_INT8: MASKED_SUM(int8_t); break;
+        case ME_INT16: MASKED_SUM(int16_t); break;
+        case ME_INT32: MASKED_SUM(int32_t); break;
+        case ME_INT64: MASKED_SUM(int64_t); break;
+        case ME_UINT8: MASKED_SUM(uint8_t); break;
+        case ME_UINT16: MASKED_SUM(uint16_t); break;
+        case ME_UINT32: MASKED_SUM(uint32_t); break;
+        case ME_UINT64: MASKED_SUM(uint64_t); break;
+        default: return false;
+    }
+#undef MASKED_SUM
+    *sum += partial;
+    *selected = active;
+    return true;
+}
+
 bool me_prod_span(me_dtype source, const void *values, size_t count,
                   uint64_t initial, bool checked, uint64_t *out) {
     return serial_span(source, values, count, initial, checked, true, out);

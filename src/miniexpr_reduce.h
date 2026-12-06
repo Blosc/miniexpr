@@ -41,6 +41,17 @@ me_dtype me_reduce_accumulator_dtype(me_dtype source, me_reduction_kind kind, me
  * non-real accumulator dtypes. */
 bool me_reduce_identity(me_reduction_kind kind, me_dtype accumulator, uint64_t *out);
 
+/* Stably refine an existing permutation by one native real key. NaNs sort last,
+ * signed zeros tie. Scratch and keys each have count entries and do not alias. */
+#define ME_ARGSORT_REFINE_API 1
+bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
+                       int64_t *positions, int64_t *scratch, uint64_t *keys);
+
+#define ME_MASKED_SUM_SPAN_API 1
+/* Add selected integer lanes modulo 2**64 and return the number selected. */
+bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_t *mask,
+                                size_t count, uint64_t *sum, size_t *selected);
+
 /* Serial default-accumulator spans. The caller validates buffers, supplies
  * initial accumulator bytes in uint64_t storage and owns the FP scope.
  * Floating sums/products preserve each rounding step and span order.

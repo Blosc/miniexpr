@@ -3,9 +3,7 @@
  */
 #include <math.h>
 #include <float.h>
-#ifdef __APPLE__
 #include <fenv.h>
-#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1915,6 +1913,15 @@ int main(void) {
     int failures = 0;
     const int n = 1024;
 
+    me_math_dispatch sleef;
+    if (me_math_dispatch_init(&sleef, ME_DSL_MATH_SLEEF, ME_DSL_ULP_OMIT)) {
+        double base[8] = {0, -0.5, 0.1, 0.2, 0.3, 0.4, 0.5, 1};
+        double powers[8] = {2, 2, 2, 2, 2, 2, 2, 2}, result[8];
+        feclearexcept(FE_ALL_EXCEPT);
+        sleef.binary_f64[ME_MATHOP_POW](base, powers, result, 8);
+        failures += result[0] != 0 || result[1] != 0.25 || fetestexcept(FE_OVERFLOW | FE_INVALID | FE_DIVBYZERO);
+        feclearexcept(FE_ALL_EXCEPT);
+    }
 #ifdef __APPLE__
     me_math_dispatch dispatch;
     if (me_math_dispatch_init(&dispatch, ME_DSL_MATH_ACCELERATE, ME_DSL_ULP_OMIT)) {

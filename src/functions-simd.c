@@ -1113,6 +1113,27 @@ IVDEP
     }
 }
 
+/* SLEEF and vForce can raise spurious exceptions or omit domain errors on nonpositive bases. */
+static inline bool vec_pow_nonpositive(const double* a, const double* b, double* out, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] <= 0) {
+            vec_pow_scalar(a, b, out, n);
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool vec_pow_f32_nonpositive(const float* a, const float* b, float* out, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] <= 0) {
+            vec_pow_f32_scalar(a, b, out, n);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void vec_sincos_scalar(const double* a, double* sin_out, double* cos_out, int n) {
     int i;
 IVDEP
@@ -1217,24 +1238,12 @@ ME_VFORCE_BINARY_F32(vec_remainder_f32_accelerate, vvremainderf)
 ME_VFORCE_BINARY_F32(vec_nextafter_f32_accelerate, vvnextafterf)
 
 static void vec_pow_accelerate(const double* a, const double* b, double* out, int n) {
-    /* vForce can raise invalid/divide for nonpositive bases with valid integer powers. */
-    for (int i = 0; i < n; i++) {
-        if (a[i] <= 0) {
-            vec_pow_scalar(a, b, out, n);
-            return;
-        }
-    }
+    if (vec_pow_nonpositive(a, b, out, n)) return;
     vvpow(out, b, a, &n);
 }
 
 static void vec_pow_f32_accelerate(const float* a, const float* b, float* out, int n) {
-    /* vForce can raise invalid/divide for nonpositive bases with valid integer powers. */
-    for (int i = 0; i < n; i++) {
-        if (a[i] <= 0) {
-            vec_pow_f32_scalar(a, b, out, n);
-            return;
-        }
-    }
+    if (vec_pow_f32_nonpositive(a, b, out, n)) return;
     vvpowf(out, b, a, &n);
 }
 
@@ -1954,6 +1963,7 @@ static ME_AVX2_TARGET void vec_trunc_f32_avx2(const float* a, float* out, int n)
 }
 
 static ME_AVX2_TARGET void vec_pow_avx2(const double* a, const double* b, double* out, int n) {
+    if (vec_pow_nonpositive(a, b, out, n)) return;
     int i = 0;
     const int limit = n & ~3;
     for (; i < limit; i += 4) {
@@ -1968,6 +1978,7 @@ static ME_AVX2_TARGET void vec_pow_avx2(const double* a, const double* b, double
 }
 
 static ME_AVX2_TARGET void vec_pow_f32_avx2(const float* a, const float* b, float* out, int n) {
+    if (vec_pow_f32_nonpositive(a, b, out, n)) return;
     int i = 0;
     const int limit = n & ~7;
     for (; i < limit; i += 8) {
@@ -3236,6 +3247,7 @@ static void vec_trunc_f32_advsimd(const float* a, float* out, int n) {
 }
 
 static void vec_pow_advsimd(const double* a, const double* b, double* out, int n) {
+    if (vec_pow_nonpositive(a, b, out, n)) return;
     int i = 0;
     const int limit = n & ~1;
     for (; i < limit; i += 2) {
@@ -3250,6 +3262,7 @@ static void vec_pow_advsimd(const double* a, const double* b, double* out, int n
 }
 
 static void vec_pow_f32_advsimd(const float* a, const float* b, float* out, int n) {
+    if (vec_pow_f32_nonpositive(a, b, out, n)) return;
     int i = 0;
     const int limit = n & ~3;
     for (; i < limit; i += 4) {
