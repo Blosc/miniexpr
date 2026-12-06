@@ -57,7 +57,7 @@ int main(void) {
         "not (0 < x < 5)", "(x < 0) or (0 < x < 5)",
         "(x > 0) and (0 < x < 5)", "where(0 < x < 5, 1, 2)",
         "(x < 0) == (0 < x < 5)", "0 < x < 12 / x",
-        "0.25 < x < 0.75",
+        "0.25 < x < 0.75", "~((x < 0) | (x >= 5))",
     };
     const double values[] = {-3, -1, 0, 0.25, 0.5, 0.75, 1, 2, 3, 4, 5, 6, 7, NAN, INFINITY};
     for (int backend = 0; backend < 2; backend++) {
@@ -81,7 +81,7 @@ int main(void) {
                     !(0 < x && x < 5), (x < 0) || (0 < x && x < 5),
                     (x > 0) && (0 < x && x < 5), (0 < x && x < 5) ? 1 : 2,
                     (x < 0) == (0 < x && x < 5), 0 < x && x < 12 / x,
-                    0.25 < x && x < 0.75,
+                    0.25 < x && x < 0.75, !((x < 0) || (x >= 5)),
                 };
                 for (size_t e = 0; e < sizeof(expressions) / sizeof(expressions[0]); e++) {
                     snprintf(source, sizeof(source), "%sdef k(x):\n    return %s\n", pragma, expressions[e]);

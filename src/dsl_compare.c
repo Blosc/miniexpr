@@ -173,7 +173,7 @@ static chain_node *chain_parse_primary(chain_parser *p) {
         node->has_chain = node->left->has_chain;
         node->end = p->end;
         chain_token(p);
-    } else if (!strcmp(p->op, "+") || !strcmp(p->op, "-") ||
+    } else if (!strcmp(p->op, "+") || !strcmp(p->op, "-") || !strcmp(p->op, "~") ||
                !strcmp(p->op, "!") || !strcmp(p->op, "not")) {
         node = chain_node_new(p, C_UNARY);
         if (!node) {
