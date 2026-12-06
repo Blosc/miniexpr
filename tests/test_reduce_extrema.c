@@ -213,6 +213,9 @@ static void test_simd_spans(void) {
     uint64_t keys[5];
     assert(me_argsort_refine(ME_FLOAT64, order_values, 5, order, work, keys));
     assert(!memcmp(order, expected_order, sizeof(order)));
+    uint32_t labels[5][2] = {{256, 1}, {255, 0}, {256, 0}, {255, 0}, {256, 1}};
+    assert(me_argsort_refine_text(labels, 5, sizeof(labels[0]), 4, order, work));
+    assert(!memcmp(order, (int64_t[]){3, 1, 2, 0, 4}, sizeof(order)));
     uint8_t mask[] = {1, 0, 0xff, 1};
     int16_t masked_values[] = {-4, 99, 2, 5};
     size_t selected = 0;

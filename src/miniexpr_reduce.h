@@ -43,9 +43,13 @@ bool me_reduce_identity(me_reduction_kind kind, me_dtype accumulator, uint64_t *
 
 /* Stably refine an existing permutation by one native real key. NaNs sort last,
  * signed zeros tie. Scratch and keys each have count entries and do not alias. */
-#define ME_ARGSORT_REFINE_API 1
+#define ME_ARGSORT_REFINE_API 2
 bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
                        int64_t *positions, int64_t *scratch, uint64_t *keys);
+
+/* Stably refine positions over contiguous records of unsigned 8- or 32-bit keys. */
+bool me_argsort_refine_text(const void *values, size_t count, size_t bytes, size_t unit,
+                            int64_t *positions, int64_t *scratch);
 
 #define ME_MASKED_SUM_SPAN_API 1
 /* Add selected integer lanes modulo 2**64 and return the number selected. */

@@ -150,6 +150,44 @@ bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
     return true;
 }
 
+static int text_compare(const uint8_t *left, const uint8_t *right, size_t bytes, size_t unit) {
+    int result = memcmp(left, right, bytes);
+    if (unit == 1 || !result) return result;
+    for (size_t i = 0; i < bytes; i += sizeof(uint32_t)) {
+        uint32_t a, b;
+        memcpy(&a, left + i, sizeof(a));
+        memcpy(&b, right + i, sizeof(b));
+        if (a != b) return a < b ? -1 : 1;
+    }
+    return 0;
+}
+
+bool me_argsort_refine_text(const void *values, size_t count, size_t bytes, size_t unit,
+                            int64_t *positions, int64_t *scratch) {
+    if (!bytes || (unit != 1 && unit != 4) || bytes % unit || count > SIZE_MAX / bytes ||
+        count > SIZE_MAX / sizeof(int64_t) || (count && (!values || !positions || !scratch))) return false;
+    for (size_t i = 0; i < count; i++)
+        if (positions[i] < 0 || (uint64_t)positions[i] >= count) return false;
+    const uint8_t *base = values;
+    int64_t *src = positions, *dst = scratch;
+    for (size_t run = 1; run < count; run *= 2) {
+        for (size_t start = 0; start < count;) {
+            size_t mid = count - start < run ? count : start + run;
+            size_t end = count - mid < run ? count : mid + run;
+            size_t a = start, b = mid;
+            for (size_t i = start; i < end; i++) {
+                bool first = b == end || (a < mid && text_compare(base + src[a] * bytes,
+                                          base + src[b] * bytes, bytes, unit) <= 0);
+                dst[i] = first ? src[a++] : src[b++];
+            }
+            start = end;
+        }
+        int64_t *tmp = src; src = dst; dst = tmp;
+    }
+    if (src != positions) memcpy(positions, src, count * sizeof(*src));
+    return true;
+}
+
 bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_t *mask,
                                 size_t count, uint64_t *sum, size_t *selected) {
     if (!sum || !selected || (count && (!mask || !values))) return false;
