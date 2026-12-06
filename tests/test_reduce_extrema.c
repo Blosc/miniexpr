@@ -239,6 +239,9 @@ static void test_simd_spans(void) {
 }
 
 int main(void) {
+    const uint8_t raw_bool[] = {0, 2, 255, 0, 4, 1, 0, 128, 77};
+    uint64_t count;
+    assert(me_sum_span(ME_BOOL, raw_bool, sizeof(raw_bool), 0, false, &count) && count == 6);
     test_integers();
     test_floating(ME_FLOAT32);
     test_floating(ME_FLOAT64);

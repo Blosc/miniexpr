@@ -93,7 +93,7 @@ static inline bool dsl_menudet_sum_integer(me_dtype source, const void *values,
     } \
 } while (0)
     switch (source) {
-    case ME_BOOL: SUM_SIGNED(bool, raw ? 1 : 0); break;
+    case ME_BOOL: SUM_SIGNED(uint8_t, raw != 0); break;
     case ME_INT8: SUM_SIGNED(int8_t, raw); break;
     case ME_INT16: SUM_SIGNED(int16_t, raw); break;
     case ME_INT32: SUM_SIGNED(int32_t, raw); break;
