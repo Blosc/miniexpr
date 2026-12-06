@@ -28,6 +28,14 @@ int main(void) {
     float lanes[][2] = {{1, -0.0f}, {3, 4}, {-2, -3}}, out[3][2];
     assert(me_scan_span_wide(ME_COMPLEX64, false, lanes, 3, true, wide, out + 2, -8));
     assert(signbit(out[2][1]) && out[0][0] == 2 && out[0][1] == 1);
+    const double delta = 0x1p-27;
+    double cancel[][2] = {{1 + delta, 1}, {1 - delta, 1}};
+    double result[2][2];
+    for (unsigned mode = 0; mode < 3; mode++) {
+        assert(me_scan_span_ordered(ME_COMPLEX128, true, cancel, 2, true, wide, result, 16, mode));
+        assert(result[1][0] == (mode == 1 ? -delta * delta : 0));
+    }
+    assert(!me_scan_span_ordered(ME_COMPLEX128, true, cancel, 2, true, wide, result, 16, 3));
     me_pairwise_sum_state states[2];
     assert(me_pairwise_sum_init(states, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);
     assert(me_pairwise_sum_init(states + 1, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);

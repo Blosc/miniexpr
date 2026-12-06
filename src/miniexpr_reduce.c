@@ -888,24 +888,27 @@ bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count
     return true;
 }
 
-bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t count,
-                       bool seed_first, uint64_t state[2], void *output, int64_t stride) {
+bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size_t count,
+                       bool seed_first, uint64_t state[2], void *output, int64_t stride, unsigned contraction) {
 #if defined(__clang__)
 #pragma STDC FENV_ACCESS ON
 #pragma STDC FP_CONTRACT OFF
 #endif
+    if (contraction > 10 || (contraction & 3) == 3) return false;
     if (!reduce_complex(dtype))
         return me_scan_span(dtype, product, values, count, seed_first, state, output, stride);
     if (!state || (count && (!values || !output))) return false;
     if (!count) return true;
     const unsigned char *src = values;
     unsigned char *dst = output;
-/* NumPy's arm64 complex accumulate contracts the first product. */
-#if defined(__aarch64__) || defined(_M_ARM64)
-#define SCAN_MADD(F, a, b, c) F(a, b, c)
-#else
-#define SCAN_MADD(F, a, b, c) ((a) * (b) + (c))
-#endif
+#define SCAN_MULTIPLY(T, F, a, b, c, d, mode, dest) do { \
+    if ((mode) == 1) (dest) = F((a), (b), (c) * (d)); \
+    else if ((mode) == 2) (dest) = F((c), (d), (a) * (b)); \
+    else { \
+        volatile T first = (a) * (b), second = (c) * (d); \
+        (dest) = first + second; \
+    } \
+} while (0)
 #define COMPLEX_SCAN(T, F) do { \
     T acc[2], lane[2]; \
     memcpy(acc, seed_first ? src : (const unsigned char *)state, sizeof(acc)); \
@@ -913,8 +916,9 @@ bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t 
     for (size_t i = seed_first ? 1 : 0; i < count; i++) { \
         memcpy(lane, src + i * sizeof(lane), sizeof(lane)); \
         if (product) { \
-            T re = SCAN_MADD(F, acc[0], lane[0], -(acc[1] * lane[1])); \
-            acc[1] = SCAN_MADD(F, acc[0], lane[1], acc[1] * lane[0]); \
+            T re; \
+            SCAN_MULTIPLY(T, F, acc[0], lane[0], -acc[1], lane[1], contraction & 3, re); \
+            SCAN_MULTIPLY(T, F, acc[0], lane[1], acc[1], lane[0], contraction >> 2, acc[1]); \
             acc[0] = re; \
         } else { \
             acc[0] += lane[0]; \
@@ -927,6 +931,16 @@ bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t 
     if (dtype == ME_COMPLEX64) COMPLEX_SCAN(float, fmaf);
     else COMPLEX_SCAN(double, fma);
 #undef COMPLEX_SCAN
-#undef SCAN_MADD
+#undef SCAN_MULTIPLY
     return true;
+}
+
+bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t count,
+                       bool seed_first, uint64_t state[2], void *output, int64_t stride) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const unsigned contraction = 5;
+#else
+    const unsigned contraction = 0;
+#endif
+    return me_scan_span_ordered(dtype, product, values, count, seed_first, state, output, stride, contraction);
 }
