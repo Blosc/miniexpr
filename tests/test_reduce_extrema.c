@@ -211,6 +211,9 @@ static void test_simd_spans(void) {
     double order_values[] = {-0.0, NAN, 0.0, -INFINITY, NAN};
     int64_t order[] = {4, 3, 2, 1, 0}, work[5], expected_order[] = {3, 2, 0, 4, 1};
     uint64_t keys[5];
+    int64_t empty_order = 23;
+    assert(me_argsort_refine(ME_UINT8, NULL, 0, &empty_order, NULL, NULL));
+    assert(empty_order == 23);
     assert(me_argsort_refine(ME_FLOAT64, order_values, 5, order, work, keys));
     assert(!memcmp(order, expected_order, sizeof(order)));
     uint32_t labels[5][2] = {{256, 1}, {255, 0}, {256, 0}, {255, 0}, {256, 1}};

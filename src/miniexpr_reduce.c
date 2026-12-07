@@ -118,6 +118,7 @@ bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
     unsigned dtype = key_type & ~ME_ORDER_SWAPPED;
     size_t width = me_order_itemsize(key_type);
     if (!width || count > SIZE_MAX / width || (count && (!positions || !scratch || !keys || !values))) return false;
+    if (!count) return true;
     bool nan_key = dtype == ME_ORDER_ISNAN32 || dtype == ME_ORDER_ISNAN64;
     bool floating = nan_key || dtype == ME_ORDER_FLOAT16_NAN_FIRST || dtype == ME_ORDER_FLOAT16 || dtype == ME_FLOAT32 || dtype == ME_FLOAT64;
     bool signed_int = dtype >= ME_INT8 && dtype <= ME_INT64;
