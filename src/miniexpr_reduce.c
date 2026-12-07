@@ -125,6 +125,7 @@ bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
     uint64_t mask = sign | (sign - 1);
     uint64_t infinity = width == 2 ? UINT16_C(0x7c00) :
                         width == 4 ? UINT32_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+    uint64_t all_or = 0, all_and = UINT64_MAX;
     for (size_t i = 0; i < count; i++) {
         if (positions[i] < 0 || (uint64_t)positions[i] >= count) return false;
         const unsigned char *src = (const unsigned char *)values + i * width;
@@ -151,20 +152,20 @@ bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
         else if (signed_int) key ^= sign;
         else if (dtype == ME_BOOL) key = key != 0;
         keys[i] = key;
+        all_or |= key;
+        all_and &= key;
     }
     int64_t *src = positions, *dst = scratch;
     for (size_t shift = 0; shift < width * 8; shift += 8) {
+        if (!(((all_or ^ all_and) >> shift) & 255)) continue;
         size_t buckets[256] = {0};
         for (size_t i = 0; i < count; i++) buckets[(keys[i] >> shift) & 255]++;
-        bool uniform = false;
         size_t start = 0;
         for (size_t b = 0; b < 256; b++) {
             size_t n = buckets[b];
-            uniform |= n == count;
             buckets[b] = start;
             start += n;
         }
-        if (uniform) continue;
         for (size_t i = 0; i < count; i++) {
             size_t bucket = (keys[src[i]] >> shift) & 255;
             dst[buckets[bucket]++] = src[i];
