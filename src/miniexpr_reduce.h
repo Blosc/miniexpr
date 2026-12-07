@@ -97,7 +97,11 @@ bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
  * Otherwise carry continues a previous span (or starts with me_reduce_identity).
  * Floating carry uses native bytes; integer carry holds the accumulator's low bits.
  * An empty span leaves carry unchanged. The caller owns the FP environment. */
-#define ME_SCAN_SPAN_API 5
+#define ME_SCAN_SPAN_API 6
+/* Component arithmetic in storage precision. The multiplication contraction is
+ * selected by the caller just as for ordered products. */
+bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
+                         size_t count, unsigned contraction, void *output, unsigned *flags);
 bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
                   bool seed_first, uint64_t *state, void *output, int64_t stride);
 
@@ -140,6 +144,9 @@ int me_pairwise_sum_init(me_pairwise_sum_state *state, me_dtype dtype);
 int me_pairwise_sum_update(me_pairwise_sum_state *state,
     const void *values, size_t count);
 /* Accumulate interleaved components into two same-precision states. */
+bool me_pairwise_sum_complex_update_cast(me_pairwise_sum_state states[2], me_dtype source,
+                                         const void *values, const uint8_t *mask, size_t count,
+                                         bool cast_before_mask, size_t *accepted);
 bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype source,
                                        const void *values, const uint8_t *mask, size_t count,
                                        size_t *accepted);

@@ -965,6 +965,54 @@ static inline void quiet_scan_pair(float lane[2], bool *cast_invalid) {
     }
 }
 
+#define SCAN_MULTIPLY(T, F, a, b, c, d, mode, dest) do { \
+    if ((mode) == 1) (dest) = F((a), (b), (c) * (d)); \
+    else if ((mode) == 2) (dest) = F((c), (d), (a) * (b)); \
+    else { \
+        volatile T first = (a) * (b), second = (c) * (d); \
+        (dest) = first + second; \
+    } \
+} while (0)
+
+bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
+                         size_t count, unsigned contraction, void *output, unsigned *flags) {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#pragma STDC FP_CONTRACT OFF
+#endif
+    if (!reduce_complex(dtype) || !flags || (count && (!left || !output)) ||
+        (op != 'p' && op != 'n' && ((op != '+' && op != '-' && op != '*') || !right)) ||
+        contraction > 10 || (contraction & 3) == 3) return false;
+    me_fp_scope scope;
+    me_fp_status status;
+    if (me_fp_scope_begin(&scope, &status, NULL) != ME_SUCCESS) return false;
+#define COMPLEX_MAP(T, F) do { \
+    const unsigned char *x = left, *y = right; \
+    unsigned char *dst = output; \
+    for (size_t i = 0; i < count; i++) { \
+        T a[2], b[2], z[2]; \
+        memcpy(a, x + i * sizeof(a), sizeof(a)); \
+        if (op == 'n' || op == 'p') { \
+            z[0] = op == 'n' ? -a[0] : a[0]; z[1] = op == 'n' ? -a[1] : a[1]; \
+        } else { \
+            memcpy(b, y + i * sizeof(b), sizeof(b)); \
+            if (op == '*') { \
+                SCAN_MULTIPLY(T, F, a[0], b[0], -a[1], b[1], contraction & 3, z[0]); \
+                SCAN_MULTIPLY(T, F, a[0], b[1], a[1], b[0], contraction >> 2, z[1]); \
+            } else if (op == '+') { z[0] = a[0]+b[0]; z[1] = a[1]+b[1]; } \
+            else { z[0] = a[0]-b[0]; z[1] = a[1]-b[1]; } \
+        } \
+        memcpy(dst + i * sizeof(z), z, sizeof(z)); \
+    } \
+} while (0)
+    if (dtype == ME_COMPLEX64) COMPLEX_MAP(float, fmaf);
+    else COMPLEX_MAP(double, fma);
+#undef COMPLEX_MAP
+    if (me_fp_scope_end(&scope, NULL) != ME_SUCCESS) return false;
+    *flags |= status.flags;
+    return true;
+}
+
 static bool scan_span_ordered(me_dtype input_dtype, me_dtype dtype, bool product, const void *values, size_t count,
                        bool seed_first, uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid) {
 #if defined(__clang__)
@@ -978,14 +1026,6 @@ static bool scan_span_ordered(me_dtype input_dtype, me_dtype dtype, bool product
     if (!count) return true;
     const unsigned char *src = values;
     unsigned char *dst = output;
-#define SCAN_MULTIPLY(T, F, a, b, c, d, mode, dest) do { \
-    if ((mode) == 1) (dest) = F((a), (b), (c) * (d)); \
-    else if ((mode) == 2) (dest) = F((c), (d), (a) * (b)); \
-    else { \
-        volatile T first = (a) * (b), second = (c) * (d); \
-        (dest) = first + second; \
-    } \
-} while (0)
 #define COMPLEX_SCAN(INPUT, T, F, PREPARE) do { \
     T acc[2]; \
     INPUT lane[2]; \

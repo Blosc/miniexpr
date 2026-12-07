@@ -549,6 +549,12 @@ bool me_pairwise_sum_complex_update(me_pairwise_sum_state states[2], const void 
 bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype source,
                                        const void *values, const uint8_t *mask, size_t count,
                                        size_t *accepted) {
+    return me_pairwise_sum_complex_update_cast(states, source, values, mask, count, false, accepted);
+}
+
+bool me_pairwise_sum_complex_update_cast(me_pairwise_sum_state states[2], me_dtype source,
+                                         const void *values, const uint8_t *mask, size_t count,
+                                         bool cast_before_mask, size_t *accepted) {
 #if defined(__clang__)
 #pragma STDC FENV_ACCESS ON
 #endif
@@ -566,7 +572,7 @@ bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype
         union { float small[128][2]; double wide[128][2]; } converted;
         size_t used = 0, n = count - pos < 128 ? count - pos : 128;
         for (size_t j = 0; j < n; j++) {
-            if (mask && !mask[pos+j]) continue;
+            if (!cast_before_mask && mask && !mask[pos+j]) continue;
             if (widen) {
                 float v[2];
                 memcpy(v, src + (pos+j)*width, sizeof(v));
@@ -581,7 +587,7 @@ bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype
             used++;
         }
         size_t added;
-        if (!me_pairwise_sum_complex_update(states, &converted, NULL, used, &added)) return false;
+        if (!me_pairwise_sum_complex_update(states, &converted, cast_before_mask && mask ? mask + pos : NULL, used, &added)) return false;
         *accepted += added;
         pos += n;
     }

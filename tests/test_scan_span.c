@@ -54,6 +54,12 @@ int main(void) {
         assert(result[1][0] == (mode == 1 ? -delta * delta : 0));
     }
     assert(!me_scan_span_ordered(ME_COMPLEX128, true, cancel, 2, true, wide, result, 16, 3));
+    unsigned map_flags = 0;
+    assert(me_complex_map_span(ME_COMPLEX128, '*', cancel, cancel + 1, 1, 1, result, &map_flags));
+    assert(result[0][0] == -delta * delta && result[0][1] == 2 && !map_flags);
+    assert(me_complex_map_span(ME_COMPLEX64, 'n', lanes, NULL, 1, 0, out, &map_flags));
+    assert(out[0][0] == -1 && !signbit(out[0][1]));
+    assert(!me_complex_map_span(ME_COMPLEX64, '*', lanes, NULL, 1, 0, out, &map_flags));
     me_pairwise_sum_state states[2];
     assert(me_pairwise_sum_init(states, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);
     assert(me_pairwise_sum_init(states + 1, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);
