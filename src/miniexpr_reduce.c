@@ -100,13 +100,30 @@ bool me_sum_span(me_dtype source, const void *values, size_t count,
 
 bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
                        int64_t *positions, int64_t *scratch, uint64_t *keys) {
-    size_t width = me_extrema_itemsize(dtype);
-    if (!width || (count && (!positions || !scratch || !keys || !values))) return false;
-    bool floating = dtype == ME_FLOAT32 || dtype == ME_FLOAT64;
+    return me_argsort_refine_key(dtype, values, count, positions, scratch, keys);
+}
+
+size_t me_order_itemsize(unsigned key_type) {
+    switch (key_type & ~ME_ORDER_SWAPPED) {
+        case ME_ORDER_FLOAT16: case ME_ORDER_FLOAT16_NAN_FIRST: return 2;
+        case ME_ORDER_ISNAN32: return 4;
+        case ME_ORDER_ISNAN64: case ME_ORDER_TIME64: return 8;
+        default: return me_extrema_itemsize((me_dtype)(key_type & ~ME_ORDER_SWAPPED));
+    }
+}
+
+bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
+                           int64_t *positions, int64_t *scratch, uint64_t *keys) {
+    unsigned dtype = key_type & ~ME_ORDER_SWAPPED;
+    size_t width = me_order_itemsize(key_type);
+    if (!width || count > SIZE_MAX / width || (count && (!positions || !scratch || !keys || !values))) return false;
+    bool nan_key = dtype == ME_ORDER_ISNAN32 || dtype == ME_ORDER_ISNAN64;
+    bool floating = nan_key || dtype == ME_ORDER_FLOAT16_NAN_FIRST || dtype == ME_ORDER_FLOAT16 || dtype == ME_FLOAT32 || dtype == ME_FLOAT64;
     bool signed_int = dtype >= ME_INT8 && dtype <= ME_INT64;
     uint64_t sign = UINT64_C(1) << (width * 8 - 1);
     uint64_t mask = sign | (sign - 1);
-    uint64_t infinity = dtype == ME_FLOAT32 ? UINT32_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+    uint64_t infinity = width == 2 ? UINT16_C(0x7c00) :
+                        width == 4 ? UINT32_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
     for (size_t i = 0; i < count; i++) {
         if (positions[i] < 0 || (uint64_t)positions[i] >= count) return false;
         const unsigned char *src = (const unsigned char *)values + i * width;
@@ -118,12 +135,19 @@ bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
             case 8: memcpy(&key, src, 8); break;
             default: return false;
         }
+        if (key_type & ME_ORDER_SWAPPED) {
+            uint64_t reversed = 0;
+            for (size_t b = 0; b < width; b++, key >>= 8) reversed = (reversed << 8) | (key & 255);
+            key = reversed;
+        }
         if (floating) {
             uint64_t magnitude = key & (sign - 1);
-            if (magnitude > infinity) key = mask;
+            if (nan_key) key = magnitude > infinity;
+            else if (magnitude > infinity) key = dtype == ME_ORDER_FLOAT16_NAN_FIRST ? 0 : mask;
             else if (!magnitude) key = sign;
             else key ^= (key & sign) ? mask : sign;
-        } else if (signed_int) key ^= sign;
+        } else if (dtype == ME_ORDER_TIME64) key = (key ^ sign) - 1; /* NaT (INT64_MIN) sorts last. */
+        else if (signed_int) key ^= sign;
         else if (dtype == ME_BOOL) key = key != 0;
         keys[i] = key;
     }

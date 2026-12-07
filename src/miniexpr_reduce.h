@@ -43,7 +43,16 @@ bool me_reduce_identity(me_reduction_kind kind, me_dtype accumulator, uint64_t *
 
 /* Stably refine an existing permutation by one native real key. NaNs sort last,
  * signed zeros tie. Scratch and keys each have count entries and do not alias. */
-#define ME_ARGSORT_REFINE_API 2
+#define ME_ARGSORT_REFINE_API 3
+/* Additional ordering projections. Numeric me_dtype values are valid keys too.
+ * ME_ORDER_SWAPPED reads a non-native-endian scalar of the same width. */
+typedef enum {
+    ME_ORDER_FLOAT16 = 64, ME_ORDER_TIME64, ME_ORDER_ISNAN32, ME_ORDER_ISNAN64, ME_ORDER_FLOAT16_NAN_FIRST,
+    ME_ORDER_SWAPPED = 128
+} me_order_projection;
+size_t me_order_itemsize(unsigned key_type);
+bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
+                           int64_t *positions, int64_t *scratch, uint64_t *keys);
 bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
                        int64_t *positions, int64_t *scratch, uint64_t *keys);
 
