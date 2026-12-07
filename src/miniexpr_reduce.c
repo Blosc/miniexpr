@@ -5,6 +5,7 @@
 #include "miniexpr_reduce.h"
 #include "miniexpr_kernel.h"
 #include "dsl_menudet_reduce.h"
+#include <float.h>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define ME_REDUCE_NEON 1
@@ -1038,6 +1039,56 @@ static inline void quiet_scan_pair(float lane[2], bool *cast_invalid) {
     else { volatile T rounded = (a) * (b); (dest) = rounded + (c); } \
 } while (0)
 
+static unsigned complex_exp_components(double real, double imag, double out[2], bool narrow) {
+    if (!isfinite(imag)) {
+        out[0] = isnan(real) || isfinite(real) ? NAN : real < 0 ? 0 : INFINITY;
+        out[1] = real == -INFINITY ? 0 : NAN;
+        return isinf(imag) && real != -INFINITY ? ME_FP_INVALID : 0;
+    }
+    if (isnan(real)) {
+        out[0] = NAN;
+        out[1] = imag == 0 ? imag : NAN;
+        return 0;
+    }
+    double factors[2] = {cos(imag), sin(imag)};
+    double scale = 1;
+    int power = 0;
+    if (real >= -700 && real <= 700) {
+        scale = exp(real);
+    } else if (fabs(real) <= 1500) {
+        /* Reduce with a split ln(2), then scale each component independently. */
+        power = (int)(real * 0x1.71547652b82fep+0);
+        double remainder = fma(-power, 0x1.62e42fefa39efp-1, real);
+        scale = exp(fma(-power, 0x1.abc9e3b39803fp-56, remainder));
+    }
+    unsigned flags = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        double factor = factors[i], value = factor;
+        if (factor != 0) {
+            if (real > 1500 || real < -1500) {
+                value = copysign(real > 0 ? INFINITY : 0, factor);
+            } else if (power) {
+                int factor_power;
+                double fraction = frexp(factor, &factor_power);
+                value = scalbn(scale * fraction, power + factor_power);
+            } else {
+                value = scale * factor;
+            }
+        }
+        if (narrow && fabs(value) > FLT_MAX) {
+            /* Round the last half-ulp without a floating cast beyond FLT_MAX. */
+            value = copysign(fabs(value) >= 0x1.ffffffp127 ? INFINITY : FLT_MAX, value);
+        }
+        if (narrow) value = (float)value;
+        if (isfinite(real) && factor != 0) {
+            if (isinf(value)) flags |= ME_FP_OVERFLOW;
+            else if (fabs(value) < (narrow ? FLT_MIN : DBL_MIN)) flags |= ME_FP_UNDERFLOW;
+        }
+        out[i] = value;
+    }
+    return flags;
+}
+
 bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
                          size_t count, unsigned contraction, void *output, unsigned *flags) {
 #if defined(__clang__)
@@ -1045,7 +1096,7 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
 #pragma STDC FP_CONTRACT OFF
 #endif
     if (!reduce_complex(dtype) || !flags || (count && (!left || !output)) ||
-        (op != 'p' && op != 'n' && op != 'c' && ((op != '+' && op != '-' && op != '*' && op != '/') || !right)) ||
+        (op != 'p' && op != 'n' && op != 'c' && op != 'e' && ((op != '+' && op != '-' && op != '*' && op != '/') || !right)) ||
         contraction > 10 || (contraction & 3) == 3) return false;
     me_fp_scope scope;
     me_fp_status status;
@@ -1056,7 +1107,11 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
     for (size_t i = 0; i < count; i++) { \
         T a[2], b[2], z[2]; \
         memcpy(a, x + i * sizeof(a), sizeof(a)); \
-        if (op == 'n' || op == 'p' || op == 'c') { \
+        if (op == 'e') { \
+            double parts[2]; \
+            *flags |= complex_exp_components(a[0], a[1], parts, sizeof(T) == sizeof(float)); \
+            z[0] = (T)parts[0]; z[1] = (T)parts[1]; \
+        } else if (op == 'n' || op == 'p' || op == 'c') { \
             z[0] = op == 'n' ? -a[0] : a[0]; z[1] = op == 'p' ? a[1] : -a[1]; \
         } else { \
             memcpy(b, y + i * sizeof(b), sizeof(b)); \
@@ -1089,7 +1144,7 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
 #undef COMPLEX_MAP
 #undef DIV_MADD
     if (me_fp_scope_end(&scope, NULL) != ME_SUCCESS) return false;
-    *flags |= status.flags;
+    if (op != 'e') *flags |= status.flags;
     return true;
 }
 

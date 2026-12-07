@@ -38,7 +38,56 @@ static void test_saturating_mean(void) {
     assert((uint8_t)sum == 128 && selected == 2 && !flags);
 }
 
+static void test_complex_exp(void) {
+    /* MP arithmetic, evaluated at the exact binary inputs and rounded once. */
+    const double input[][2] = {{1.25, -0.75}, {710.1, 0x1.921fb54442d18p-1}, {-744, 0.25}};
+    const double reference[][2] = {
+        {0x1.46e4655b6e85dp+1, -0x1.3088164579341p+1},
+        {0x1.f13907025a0c7p+1023, 0x1.f13907025a0c6p+1023},
+        {0x1p-1073, 0},
+    };
+    double out[3][2];
+    unsigned flags = 0;
+    assert(me_complex_map_span(ME_COMPLEX128, 'e', input, NULL, 3, 0, out, &flags));
+    assert(flags == ME_FP_UNDERFLOW);
+    for (size_t i = 0; i < 3; i++) {
+        for (size_t j = 0; j < 2; j++) {
+            double expected = reference[i][j];
+            assert(fabs(out[i][j] - expected) <= fmax(4e-15 * fabs(expected), 0x1p-1074));
+        }
+    }
+    const float wide[2] = {89.0f, 0x1.921fb6p-1f};
+    float narrow[2];
+    flags = 0;
+    assert(me_complex_map_span(ME_COMPLEX64, 'e', wide, NULL, 1, 0, narrow, &flags));
+    assert(!flags && fabsf(narrow[0] / 0x1.ddaa84p+127f - 1) < 3e-7f);
+    assert(fabsf(narrow[1] / 0x1.ddaa86p+127f - 1) < 3e-7f);
+
+    const double leading[] = {1000, 0x1p-500};
+    assert(me_complex_map_span(ME_COMPLEX128, 'e', leading, NULL, 1, 0, out, &flags));
+    assert(flags == ME_FP_OVERFLOW && isinf(out[0][0]));
+    assert(fabs(out[0][1] / 0x1.9e72379aed73bp+942 - 1) < 4e-15);
+
+    const double special[][2] = {{1, -0.0}, {1, INFINITY}, {INFINITY, -0.0},
+                                 {-INFINITY, -0.0}, {NAN, -0.0}, {1, NAN},
+                                 {-INFINITY, NAN}, {INFINITY, INFINITY}};
+    for (size_t i = 0; i < sizeof(special) / sizeof(*special); i++) {
+        flags = 0;
+        assert(me_complex_map_span(ME_COMPLEX128, 'e', special[i], NULL, 1, 0, out, &flags));
+        if (i == 1 || i == 7) assert(flags == ME_FP_INVALID);
+        else assert(!flags);
+        if (i == 0) assert(out[0][0] > 2.7 && out[0][0] < 2.8);
+        if (i == 2 || i == 7) assert(out[0][0] == INFINITY);
+        if (i == 3 || i == 6) assert(out[0][0] == 0 && !signbit(out[0][0]));
+        if (i == 1 || i == 4 || i == 5) assert(isnan(out[0][0]));
+        if (i == 0 || (i >= 2 && i <= 4)) assert(out[0][1] == 0 && signbit(out[0][1]));
+        if (i == 6) assert(out[0][1] == 0 && !signbit(out[0][1]));
+        if (i == 1 || i == 5 || i == 7) assert(isnan(out[0][1]));
+    }
+}
+
 int main(void) {
+    test_complex_exp();
     test_saturating_mean();
     uint8_t input[] = {127, 1, 255, 2};
     uint8_t reverse[4];
