@@ -981,7 +981,7 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
 #pragma STDC FP_CONTRACT OFF
 #endif
     if (!reduce_complex(dtype) || !flags || (count && (!left || !output)) ||
-        (op != 'p' && op != 'n' && ((op != '+' && op != '-' && op != '*') || !right)) ||
+        (op != 'p' && op != 'n' && op != 'c' && ((op != '+' && op != '-' && op != '*') || !right)) ||
         contraction > 10 || (contraction & 3) == 3) return false;
     me_fp_scope scope;
     me_fp_status status;
@@ -992,8 +992,8 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
     for (size_t i = 0; i < count; i++) { \
         T a[2], b[2], z[2]; \
         memcpy(a, x + i * sizeof(a), sizeof(a)); \
-        if (op == 'n' || op == 'p') { \
-            z[0] = op == 'n' ? -a[0] : a[0]; z[1] = op == 'n' ? -a[1] : a[1]; \
+        if (op == 'n' || op == 'p' || op == 'c') { \
+            z[0] = op == 'n' ? -a[0] : a[0]; z[1] = op == 'p' ? a[1] : -a[1]; \
         } else { \
             memcpy(b, y + i * sizeof(b), sizeof(b)); \
             if (op == '*') { \
