@@ -246,6 +246,9 @@ bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_
 bool me_sum_saturating_float_span(me_dtype source, me_dtype accumulator, const void *values,
                                   const uint8_t *mask, size_t count, uint64_t *sum,
                                   size_t *selected, unsigned *flags) {
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
     bool is_signed = accumulator >= ME_INT8 && accumulator <= ME_INT64;
     if (!reduce_float(source) || (!is_signed && !(accumulator >= ME_UINT8 && accumulator <= ME_UINT64)) ||
         !sum || !selected || !flags || (count && !values)) return false;
