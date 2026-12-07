@@ -97,9 +97,10 @@ bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
  * Otherwise carry continues a previous span (or starts with me_reduce_identity).
  * Floating carry uses native bytes; integer carry holds the accumulator's low bits.
  * An empty span leaves carry unchanged. The caller owns the FP environment. */
-#define ME_SCAN_SPAN_API 7
+#define ME_SCAN_SPAN_API 8
 /* Component arithmetic in storage precision (c conjugates the input). The multiplication contraction is
- * selected by the caller just as for ordered products. */
+ * selected by the caller just as for ordered products. For division, a nonzero
+ * contraction requests fused multiply-add in the scaled quotient. */
 bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
                          size_t count, unsigned contraction, void *output, unsigned *flags);
 bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,

@@ -61,6 +61,11 @@ int main(void) {
     assert(out[0][0] == -1 && !signbit(out[0][1]));
     assert(me_complex_map_span(ME_COMPLEX64, 'c', lanes, NULL, 1, 0, out, &map_flags));
     assert(out[0][0] == 1 && !signbit(out[0][1]) && !map_flags);
+    double numerator[2] = {-1, 1 + delta}, denominator[2] = {1, 1 - delta};
+    assert(me_complex_map_span(ME_COMPLEX128, '/', numerator, denominator, 1, 0, result, &map_flags));
+    assert(result[0][0] == 0);
+    assert(me_complex_map_span(ME_COMPLEX128, '/', numerator, denominator, 1, 1, result, &map_flags));
+    assert(result[0][0] < 0);
     assert(!me_complex_map_span(ME_COMPLEX64, '*', lanes, NULL, 1, 0, out, &map_flags));
     me_pairwise_sum_state states[2];
     assert(me_pairwise_sum_init(states, ME_FLOAT32) == ME_PAIRWISE_SUM_SUCCESS);

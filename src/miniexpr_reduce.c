@@ -974,6 +974,11 @@ static inline void quiet_scan_pair(float lane[2], bool *cast_invalid) {
     } \
 } while (0)
 
+#define DIV_MADD(T, F, a, b, c, dest) do { \
+    if (contraction) (dest) = F((a), (b), (c)); \
+    else { volatile T rounded = (a) * (b); (dest) = rounded + (c); } \
+} while (0)
+
 bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
                          size_t count, unsigned contraction, void *output, unsigned *flags) {
 #if defined(__clang__)
@@ -981,7 +986,7 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
 #pragma STDC FP_CONTRACT OFF
 #endif
     if (!reduce_complex(dtype) || !flags || (count && (!left || !output)) ||
-        (op != 'p' && op != 'n' && op != 'c' && ((op != '+' && op != '-' && op != '*') || !right)) ||
+        (op != 'p' && op != 'n' && op != 'c' && ((op != '+' && op != '-' && op != '*' && op != '/') || !right)) ||
         contraction > 10 || (contraction & 3) == 3) return false;
     me_fp_scope scope;
     me_fp_status status;
@@ -999,6 +1004,21 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
             if (op == '*') { \
                 SCAN_MULTIPLY(T, F, a[0], b[0], -a[1], b[1], contraction & 3, z[0]); \
                 SCAN_MULTIPLY(T, F, a[0], b[1], a[1], b[0], contraction >> 2, z[1]); \
+            } else if (op == '/') { \
+                bool real_dominates = fabs(b[0]) >= fabs(b[1]); \
+                unsigned major = real_dominates ? 0 : 1, minor = 1 - major; \
+                if (b[major] == 0 && b[minor] == 0) { \
+                    z[0] = a[0] / (T)0; z[1] = a[1] / (T)0; \
+                } else { \
+                    T ratio = b[minor] / b[major]; \
+                    T denom; DIV_MADD(T, F, b[minor], ratio, b[major], denom); \
+                    T scale = (T)1 / denom; \
+                    T real; DIV_MADD(T, F, a[minor], ratio, a[major], real); \
+                    T factor = real_dominates ? -a[0] : a[1]; \
+                    T addend = real_dominates ? a[1] : -a[0]; \
+                    T imag; DIV_MADD(T, F, factor, ratio, addend, imag); \
+                    z[0] = real * scale; z[1] = imag * scale; \
+                } \
             } else if (op == '+') { z[0] = a[0]+b[0]; z[1] = a[1]+b[1]; } \
             else { z[0] = a[0]-b[0]; z[1] = a[1]-b[1]; } \
         } \
@@ -1008,6 +1028,7 @@ bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *
     if (dtype == ME_COMPLEX64) COMPLEX_MAP(float, fmaf);
     else COMPLEX_MAP(double, fma);
 #undef COMPLEX_MAP
+#undef DIV_MADD
     if (me_fp_scope_end(&scope, NULL) != ME_SUCCESS) return false;
     *flags |= status.flags;
     return true;
