@@ -4,7 +4,42 @@
 #endif
 #include <assert.h>
 
+static void test_saturating_mean(void) {
+    const struct {me_dtype dtype; unsigned exponent; bool sign;} cases[] = {
+        {ME_INT8, 7, true}, {ME_INT16, 15, true}, {ME_INT32, 31, true}, {ME_INT64, 63, true},
+        {ME_UINT8, 8, false}, {ME_UINT16, 16, false}, {ME_UINT32, 32, false}, {ME_UINT64, 64, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        unsigned exponent = cases[i].exponent;
+        double upper = ldexp(1.0, exponent), lower = cases[i].sign ? -upper : 0;
+        uint64_t high = UINT64_MAX >> (64 - exponent), low = cases[i].sign ? ~high : 0;
+        const double values[] = {upper, nextafter(upper, 0), lower, nextafter(lower, -INFINITY),
+                                 INFINITY, -INFINITY, NAN, -0.75, -0.0};
+        const uint64_t expected[] = {high, (uint64_t)values[1], low, low, high, low, 0, 0, 0};
+        for (size_t j = 0; j < sizeof(values) / sizeof(*values); j++) {
+            uint64_t sum = 0;
+            size_t selected = 0;
+            unsigned flags = 0;
+            assert(me_sum_saturating_float_span(ME_FLOAT64, cases[i].dtype, values + j,
+                                                NULL, 1, &sum, &selected, &flags));
+            assert(sum == expected[j] && selected == 1);
+            bool invalid = j == 0 || (j >= 4 && j <= 6) || (j == 3 && trunc(values[j]) < lower);
+            assert(flags == (invalid ? ME_FP_INVALID : 0));
+        }
+    }
+    const float values[] = {INFINITY, 127.75f, NAN, 1.0f};
+    const uint8_t mask[] = {0, 1, 0, 1}, empty[] = {0, 0, 0, 0};
+    uint64_t sum = 0;
+    size_t selected = 99;
+    unsigned flags = 0;
+    assert(me_sum_saturating_float_span(ME_FLOAT32, ME_INT8, values, empty, 4, &sum, &selected, &flags));
+    assert(!sum && !selected && !flags);
+    assert(me_sum_saturating_float_span(ME_FLOAT32, ME_INT8, values, mask, 4, &sum, &selected, &flags));
+    assert((uint8_t)sum == 128 && selected == 2 && !flags);
+}
+
 int main(void) {
+    test_saturating_mean();
     uint8_t input[] = {127, 1, 255, 2};
     uint8_t reverse[4];
     uint64_t carry = 0;

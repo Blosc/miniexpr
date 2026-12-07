@@ -243,6 +243,62 @@ bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_
     return true;
 }
 
+bool me_sum_saturating_float_span(me_dtype source, me_dtype accumulator, const void *values,
+                                  const uint8_t *mask, size_t count, uint64_t *sum,
+                                  size_t *selected, unsigned *flags) {
+    bool is_signed = accumulator >= ME_INT8 && accumulator <= ME_INT64;
+    if (!reduce_float(source) || (!is_signed && !(accumulator >= ME_UINT8 && accumulator <= ME_UINT64)) ||
+        !sum || !selected || !flags || (count && !values)) return false;
+    unsigned bits = (unsigned)me_extrema_itemsize(accumulator) * 8;
+    unsigned exponent = bits - is_signed;
+    double upper = ldexp(1.0, exponent), lower = is_signed ? -upper : 0;
+    uint64_t high = UINT64_MAX >> (64 - exponent);
+    uint64_t low = is_signed ? ~high : 0;
+    const unsigned char *data = values;
+    uint64_t partial = 0;
+    size_t active = 0;
+    bool invalid = false;
+    for (size_t i = 0; i < count; i++) {
+        if (mask && !mask[i]) continue;
+        active++;
+        double x;
+        /* Classify NaNs before widening so signaling NaNs only set the cast flag. */
+        if (source == ME_FLOAT32) {
+            uint32_t raw;
+            float f;
+            memcpy(&raw, data + i * sizeof(raw), sizeof(raw));
+            if ((raw & UINT32_C(0x7fffffff)) > UINT32_C(0x7f800000)) {
+                invalid = true;
+                continue;
+            }
+            memcpy(&f, &raw, sizeof(f));
+            x = f;
+        } else {
+            uint64_t raw;
+            memcpy(&raw, data + i * sizeof(raw), sizeof(raw));
+            if ((raw & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) {
+                invalid = true;
+                continue;
+            }
+            memcpy(&x, &raw, sizeof(x));
+        }
+        x = trunc(x);
+        if (x < lower) {
+            partial += low;
+            invalid = true;
+        } else if (x >= upper) {
+            partial += high;
+            invalid = true;
+        } else {
+            partial += is_signed ? (uint64_t)(int64_t)x : (uint64_t)x;
+        }
+    }
+    *sum += partial;
+    *selected = active;
+    if (invalid) *flags |= ME_FP_INVALID;
+    return true;
+}
+
 bool me_prod_span(me_dtype source, const void *values, size_t count,
                   uint64_t initial, bool checked, uint64_t *out) {
     return serial_span(source, values, count, initial, checked, true, out);

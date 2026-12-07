@@ -65,6 +65,13 @@ bool me_argsort_refine_text(const void *values, size_t count, size_t bytes, size
 bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_t *mask,
                                 size_t count, uint64_t *sum, size_t *selected);
 
+#define ME_SATURATING_MEAN_SPAN_API 1
+/* Add selected truncated, saturated float lanes modulo 2**64. A NULL mask
+ * selects every lane. The caller narrows the total to the accumulator width. */
+bool me_sum_saturating_float_span(me_dtype source, me_dtype accumulator, const void *values,
+                                  const uint8_t *mask, size_t count, uint64_t *sum,
+                                  size_t *selected, unsigned *flags);
+
 /* Serial default-accumulator spans. The caller validates buffers, supplies
  * initial accumulator bytes in uint64_t storage and owns the FP scope.
  * Floating sums/products preserve each rounding step and span order.
