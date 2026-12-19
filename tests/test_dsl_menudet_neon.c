@@ -156,7 +156,14 @@ static void check_f64_ops_and_exceptions(void) {
     sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = ME_FLOAT64;
     sig.cardinality = ME_ELEMENTWISE;
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
 
     const char *src = "def k(a, b):\n    t = -a + b\n    return (t / b) * (a - b)\n";
@@ -233,7 +240,14 @@ static void check_all_zero_mask_uniform_div0(void) {
     sig.captures = caps; sig.ncaptures = 2;
     sig.output_dtype = ME_FLOAT32; sig.cardinality = ME_ELEMENTWISE;
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     me_kernel *k = NULL;
     me_error err = {0};
@@ -277,7 +291,14 @@ static void check_f64_sweep(const char *name, const char *src,
     sig.captures = ncaps ? caps : NULL; sig.ncaptures = (size_t)ncaps;
     sig.output_dtype = ME_FLOAT64; sig.cardinality = ME_ELEMENTWISE;
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     me_kernel *k = NULL; me_error err = {0};
     assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
@@ -343,7 +364,14 @@ static void check_fallbacks(void) {
     me_signature sig = ME_SIGNATURE_INITIALIZER;
     sig.inputs = &in; sig.ninputs = 1; sig.output_dtype = ME_FLOAT32; sig.cardinality = ME_ELEMENTWISE;
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     me_kernel *k = NULL; me_error err = {0};
     assert(me_prepare_menudet("0.2", "def k(x):\n    dead = x / 0.0\n    return x\n",
@@ -445,7 +473,14 @@ static void check_multithreaded(void) {
     sig.inputs = &in; sig.ninputs = 1; sig.captures = caps; sig.ncaptures = 2;
     sig.output_dtype = ME_FLOAT32; sig.cardinality = ME_ELEMENTWISE;
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     me_kernel *k = NULL; me_error err = {0};
     assert(me_prepare_menudet("0.2", "def k(x, a, b):\n    t = a*x + b\n    return t*t + a*x\n",
@@ -480,7 +515,14 @@ static void check_uniform_conversion(void) {
     int64_t cap_i = 7;
     const char *src = "def k(x, c):\n    return x + c\n";
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     for (int f64 = 0; f64 <= 1; f64++) {
         me_dtype dt = f64 ? ME_FLOAT64 : ME_FLOAT32;
@@ -518,7 +560,14 @@ static void check_uniform_conversion(void) {
 static void check_float_compares(void) {
     const char *ops[6] = {"==", "!=", "<", "<=", ">", ">="};
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     for (int f64 = 0; f64 <= 1; f64++) {
         me_dtype dt = f64 ? ME_FLOAT64 : ME_FLOAT32;
@@ -602,7 +651,14 @@ static void check_integer_ops(void) {
         ME_INT8, ME_UINT8, ME_INT16, ME_UINT16, ME_INT32, ME_UINT32, ME_INT64, ME_UINT64
     };
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
-    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+#if defined(_WIN32)
+    /* Windows builds do not guarantee tcc.dll is on PATH for declined kernels;
+     * still assert jit_simd_fn == NULL and exact semantics via fallback. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+#else
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+#endif
+    opts.jit_compiler = ME_COMPILER_TCC;
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     const size_t lengths[] = {0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 65};
     for (size_t di = 0; di < sizeof(dtypes) / sizeof(dtypes[0]); di++) {
