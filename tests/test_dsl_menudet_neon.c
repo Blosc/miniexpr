@@ -1341,6 +1341,140 @@ static void check_phase_d_loops(void) {
     free(cr64); free(ci64); free(o64); free(r64); free(mask);
 }
 
+static void check_phase_e_reductions(void) {
+    bool expect_jit = false;
+#if (defined(__aarch64__) && !defined(_WIN32)) || defined(__x86_64__) || defined(_M_X64)
+#if !defined(__EMSCRIPTEN__)
+    expect_jit = !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_REDUCE_FUSED") &&
+                 !getenv("ME_DSL_JIT_NEON_FUSED") && !getenv("ME_DSL_JIT_AVX2_FUSED");
+#endif
+#endif
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+    opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT;
+    opts.inherit_environment = false;
+    me_run_options r_ref = ME_RUN_OPTIONS_INITIALIZER;
+    r_ref.execution = ME_RUN_INTERPRET;
+
+    const size_t lens[] = {0, 1, 7, 255, 256, 257, 1025};
+    const size_t max_n = 1025;
+    float *fa = malloc(max_n * sizeof(float)), *fb = malloc(max_n * sizeof(float)), *fc = malloc(max_n * sizeof(float));
+    double *da = malloc(max_n * sizeof(double)), *db = malloc(max_n * sizeof(double)), *dc = malloc(max_n * sizeof(double));
+    int32_t *ia = malloc(max_n * sizeof(int32_t)), *ib = malloc(max_n * sizeof(int32_t));
+    uint8_t *mask = malloc(max_n);
+    for (size_t i = 0; i < max_n; i++) {
+        fa[i] = (float)((int)(i % 37) - 18) * 0.125f;
+        fb[i] = (float)((int)(i % 19) - 9) * 0.25f;
+        fc[i] = (float)((int)(i % 11) - 5) * 0.5f;
+        da[i] = (double)fa[i];
+        db[i] = (double)fb[i];
+        dc[i] = (double)fc[i];
+        ia[i] = (int32_t)(i % 23) - 11;
+        ib[i] = (int32_t)(i % 17) - 8;
+        mask[i] = (uint8_t)((i % 3) != 0);
+    }
+
+    struct { const char *src; int n_in; me_dtype in_dt; me_dtype out_dt; } cases[] = {
+        {"def k(a, b, c):\n    return block_sum(a * b + c)\n", 3, ME_FLOAT32, ME_FLOAT32},
+        {"def k(a, b):\n    return block_mean(a * b)\n", 2, ME_FLOAT32, ME_FLOAT32},
+        {"def k(a):\n    return block_prod(a + float32(1.0))\n", 1, ME_FLOAT32, ME_FLOAT32},
+        {"def k(a, b):\n    return block_min(a - b)\n", 2, ME_FLOAT32, ME_FLOAT32},
+        {"def k(a):\n    return block_max(fabs(a))\n", 1, ME_FLOAT32, ME_FLOAT32},
+        {"def k(a, b):\n    return block_any(a > b)\n", 2, ME_FLOAT32, ME_BOOL},
+        {"def k(a, b):\n    return block_all(a > b)\n", 2, ME_FLOAT32, ME_BOOL},
+        {"def k(a, b, c):\n    return block_sum(a * b + c)\n", 3, ME_FLOAT64, ME_FLOAT64},
+        {"def k(a, b):\n    return block_min(a - b)\n", 2, ME_FLOAT64, ME_FLOAT64},
+        {"def k(a, b):\n    return block_sum(a * b)\n", 2, ME_INT32, ME_INT64},
+    };
+    const char *in_names[3] = {"a", "b", "c"};
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        me_input_spec ins[3];
+        for (int k = 0; k < cases[ci].n_in; k++) ins[k] = (me_input_spec){in_names[k], cases[ci].in_dt, 0};
+        me_signature sig = ME_SIGNATURE_INITIALIZER;
+        sig.inputs = ins; sig.ninputs = (size_t)cases[ci].n_in;
+        sig.output_dtype = cases[ci].out_dt; sig.cardinality = ME_BLOCK_SCALAR;
+        me_kernel *k = NULL; me_error err = {0};
+        me_status ps = me_prepare_menudet("0.2", cases[ci].src, &sig, &opts, &k, &err);
+        if (ps != ME_SUCCESS || !k) {
+            fprintf(stderr, "phase_e prepare failed ci=%zu src=%s status=%d msg=%s\n",
+                    ci, cases[ci].src, (int)ps, err.message);
+            abort();
+        }
+        if (expect_jit) assert(k->program->jit_fused_plan != NULL);
+        size_t oes = (cases[ci].out_dt == ME_BOOL) ? 1 : (cases[ci].out_dt == ME_FLOAT32) ? 4 : 8;
+        size_t ies = (cases[ci].in_dt == ME_FLOAT64) ? 8 : 4;
+        for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+            size_t n = lens[li];
+            for (int mm = 0; mm < 2; mm++) {
+                me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
+                if (mm == 1) { blk.valid_mask = mask; blk.valid_mask_capacity = n; }
+                me_buffer bufs[3];
+                if (cases[ci].in_dt == ME_FLOAT32) {
+                    bufs[0] = (me_buffer){fa, n * ies}; bufs[1] = (me_buffer){fb, n * ies}; bufs[2] = (me_buffer){fc, n * ies};
+                } else if (cases[ci].in_dt == ME_FLOAT64) {
+                    bufs[0] = (me_buffer){da, n * ies}; bufs[1] = (me_buffer){db, n * ies}; bufs[2] = (me_buffer){dc, n * ies};
+                } else {
+                    bufs[0] = (me_buffer){ia, n * ies}; bufs[1] = (me_buffer){ib, n * ies};
+                }
+                uint64_t out_v = 0, ref_v = 0;
+                me_status sr = me_eval_block(k, bufs, (size_t)cases[ci].n_in, (me_mut_buffer){&ref_v, oes}, &blk, &r_ref, &err);
+                me_status so = me_eval_block(k, bufs, (size_t)cases[ci].n_in, (me_mut_buffer){&out_v, oes}, &blk, NULL, &err);
+                assert(so == sr);
+                if (so == ME_SUCCESS && memcmp(&out_v, &ref_v, oes) != 0) {
+                    fprintf(stderr, "phase_e mismatch ci=%zu n=%zu mm=%d out=0x%llx ref=0x%llx\n",
+                            ci, n, mm, (unsigned long long)out_v, (unsigned long long)ref_v);
+                    abort();
+                }
+            }
+        }
+        me_kernel_free(k);
+    }
+
+    /* Special float values: NaN payload and -0.0 in min/max. */
+    {
+        float sf[64], sref = 0, sout = 0;
+        for (int i = 0; i < 64; i++) sf[i] = 0.0f;
+        sf[5] = -0.0f;
+        me_input_spec ins[1] = {{"a", ME_FLOAT32, 0}};
+        me_signature sig = ME_SIGNATURE_INITIALIZER;
+        sig.inputs = ins; sig.ninputs = 1; sig.output_dtype = ME_FLOAT32; sig.cardinality = ME_BLOCK_SCALAR;
+        me_kernel *k = NULL; me_error err = {0};
+        assert(me_prepare_menudet("0.2", "def k(a):\n    return block_min(a + float32(0.0))\n", &sig, &opts, &k, &err) == ME_SUCCESS && k);
+        me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = 64;
+        me_buffer buf = {sf, sizeof(sf)};
+        assert(me_eval_block(k, &buf, 1, (me_mut_buffer){&sref, 4}, &blk, &r_ref, &err) == ME_SUCCESS);
+        assert(me_eval_block(k, &buf, 1, (me_mut_buffer){&sout, 4}, &blk, NULL, &err) == ME_SUCCESS);
+        assert(memcmp(&sout, &sref, 4) == 0);
+        uint32_t qnan_bits = 0x7FC12345U;
+        memcpy(&sf[12], &qnan_bits, 4);
+        assert(me_eval_block(k, &buf, 1, (me_mut_buffer){&sref, 4}, &blk, &r_ref, &err) == ME_SUCCESS);
+        assert(me_eval_block(k, &buf, 1, (me_mut_buffer){&sout, 4}, &blk, NULL, &err) == ME_SUCCESS);
+        assert(memcmp(&sout, &sref, 4) == 0);
+        me_kernel_free(k);
+    }
+
+    /* Integer sum overflow rejection parity. */
+    {
+        int64_t oa[64], ob[64], out_v = 0, ref_v = 0;
+        for (int i = 0; i < 64; i++) { oa[i] = INT64_MAX / 2; ob[i] = 100; }
+        me_input_spec ins[2] = {{"a", ME_INT64, 0}, {"b", ME_INT64, 0}};
+        me_signature sig = ME_SIGNATURE_INITIALIZER;
+        sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = ME_INT64; sig.cardinality = ME_BLOCK_SCALAR;
+        me_kernel *k = NULL; me_error err = {0};
+        assert(me_prepare_menudet("0.2", "def k(a, b):\n    return block_sum(a + b)\n", &sig, &opts, &k, &err) == ME_SUCCESS && k);
+        me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = 64;
+        me_buffer bufs[2] = {{oa, sizeof(oa)}, {ob, sizeof(ob)}};
+        me_status sr = me_eval_block(k, bufs, 2, (me_mut_buffer){&ref_v, 8}, &blk, &r_ref, &err);
+        me_status so = me_eval_block(k, bufs, 2, (me_mut_buffer){&out_v, 8}, &blk, NULL, &err);
+        assert(so != ME_SUCCESS && sr != ME_SUCCESS);
+        me_kernel_free(k);
+    }
+
+    free(fa); free(fb); free(fc); free(da); free(db); free(dc);
+    free(ia); free(ib); free(mask);
+}
+
 int main(void) {
     const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025};
     const char *ab[] = {"a", "b"};
@@ -1420,6 +1554,7 @@ int main(void) {
     check_phase_a_coverage();
     check_phase_b_math_fuse();
     check_phase_d_loops();
+    check_phase_e_reductions();
     printf("test_dsl_menudet_neon: ALL PASSED\n");
     return 0;
 }

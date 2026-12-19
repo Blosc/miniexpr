@@ -11,6 +11,7 @@
 #include "dsl_menudet_simd.h"
 #include "dsl_math_dispatch.h"
 #include "dsl_menudet_expr.h"
+#include "dsl_menudet_reduce.h"
 #include "dsl_menudet_types.h"
 #include "functions-simd.h"
 
@@ -39,6 +40,7 @@ typedef struct {
     int n_stage_inputs;
     int input_refs[ME_MAX_VARS];
     bool input_is_uniform[ME_MAX_VARS];
+    size_t input_elem_size[ME_MAX_VARS];
     me_dsl_jit_kernel_fn fn;
     void *exec_mem;
     size_t exec_mem_size;
@@ -51,7 +53,7 @@ typedef struct {
 } mf_stage;
 
 typedef struct {
-    int kind; /* 0 = math_fuse */
+    int kind; /* 0 = math_fuse, 1 = reduce_fuse */
     me_dtype dtype;
     int elem_size;
     int n_inputs;
@@ -59,7 +61,39 @@ typedef struct {
     int n_tiles;
     int n_stages;
     mf_stage stages[MF_MAX_STAGES];
+    /* For kind == 1 (reduce_fuse) */
+    me_reduce_kind reduce_kind;
+    me_dtype arg_dtype;
+    me_dtype acc_dtype;
+    me_dtype out_dtype;
 } mf_plan;
+
+static bool rf_env_enabled(void) {
+    const char *env = getenv("ME_DSL_JIT_REDUCE_FUSED");
+    if (env && strcmp(env, "0") == 0) return false;
+    return dsl_menudet_simd_env_enabled(NULL);
+}
+
+static bool rf_is_float(me_dtype d) {
+    return d == ME_FLOAT32 || d == ME_FLOAT64;
+}
+static bool rf_is_unsigned(me_dtype d) {
+    return d == ME_BOOL || d == ME_UINT8 || d == ME_UINT16 || d == ME_UINT32 || d == ME_UINT64;
+}
+static bool rf_is_numeric(me_dtype d) {
+    return rf_is_float(d) || d == ME_BOOL ||
+           d == ME_INT8 || d == ME_INT16 || d == ME_INT32 || d == ME_INT64 ||
+           d == ME_UINT8 || d == ME_UINT16 || d == ME_UINT32 || d == ME_UINT64;
+}
+static int rf_elem_size(me_dtype d) {
+    switch (d) {
+        case ME_BOOL: case ME_INT8: case ME_UINT8: return 1;
+        case ME_INT16: case ME_UINT16: return 2;
+        case ME_INT32: case ME_UINT32: case ME_FLOAT32: return 4;
+        case ME_INT64: case ME_UINT64: case ME_FLOAT64: return 8;
+        default: return 0;
+    }
+}
 
 static bool mf_env_enabled(void) {
     const char *env = getenv("ME_DSL_JIT_MATH_FUSED");
@@ -452,8 +486,178 @@ bool dsl_menudet_try_prepare_math_fuse(me_dsl_compiled_program *p) {
 }
 
 bool dsl_menudet_try_prepare_reduce_fuse(me_dsl_compiled_program *p) {
-    (void)p;
-    return false;
+    if (!p || !rf_env_enabled()) return false;
+    if (!p->output_is_scalar || p->compiler != ME_DSL_COMPILER_LIBTCC || p->fp_mode != ME_DSL_FP_STRICT) {
+        return false;
+    }
+    if (p->uses_ndim || p->uses_flat_idx || p->uses_i_mask || p->uses_n_mask) return false;
+    if (p->block.nstmts != 1 || p->block.stmts[0]->kind != ME_DSL_STMT_RETURN) return false;
+    const me_expr *ret = p->block.stmts[0]->as.return_stmt.expr.expr;
+    if (!ret || !IS_FUNCTION(ret->type) || !ret->function || ARITY(ret->type) != 1) return false;
+    if (ret->dtype != p->output_dtype) return false;
+    me_reduce_kind rkind = reduction_kind(ret->function);
+    if (rkind != ME_REDUCE_SUM && rkind != ME_REDUCE_MEAN && rkind != ME_REDUCE_PROD &&
+        rkind != ME_REDUCE_MIN && rkind != ME_REDUCE_MAX &&
+        rkind != ME_REDUCE_ANY && rkind != ME_REDUCE_ALL) {
+        return false;
+    }
+    const me_expr *arg = (const me_expr *)ret->parameters[0];
+    if (!arg || !rf_is_numeric(arg->dtype)) return false;
+
+    me_dtype acc_dtype = ret->dtype;
+    if (rkind == ME_REDUCE_MEAN) {
+        acc_dtype = rf_is_float(arg->dtype) ? arg->dtype :
+                    rf_is_unsigned(arg->dtype) ? ME_UINT64 : ME_INT64;
+    }
+    bool direct_float = (arg->dtype == acc_dtype && rf_is_float(acc_dtype));
+    bool direct_integer = (!rf_is_float(arg->dtype) && rf_is_numeric(arg->dtype) &&
+                           acc_dtype == (rf_is_unsigned(arg->dtype) ? ME_UINT64 : ME_INT64));
+    bool arithmetic = (rkind == ME_REDUCE_SUM || rkind == ME_REDUCE_PROD ||
+                       (rkind == ME_REDUCE_MEAN && direct_integer));
+    bool extrema = (rkind == ME_REDUCE_MIN || rkind == ME_REDUCE_MAX);
+    bool logical = (rkind == ME_REDUCE_ANY || rkind == ME_REDUCE_ALL);
+    if (rkind == ME_REDUCE_MEAN && !direct_float && !direct_integer) return false;
+    if (arithmetic && !direct_float && !direct_integer) return false;
+    if (extrema && arg->dtype != acc_dtype) return false;
+    if (logical && !rf_is_numeric(arg->dtype)) return false;
+
+    pj_arith_dag dag;
+    const char *reason = NULL;
+    if (!dsl_menudet_match_expr_dag(&dag, p, arg, &reason)) return false;
+    if (dag.count <= 0 || dag.root < 0 || dag.nodes[dag.root].uniform) return false;
+    bool is_compare = (dag.nodes[dag.root].kind == PJ_ARITH_NODE_COMPARE);
+    me_dtype out_elem_dt = is_compare ? ME_BOOL : dag.dtype;
+    if (out_elem_dt != arg->dtype) return false;
+    int es = rf_elem_size(arg->dtype);
+    if (es <= 0) return false;
+
+    me_dsl_jit_kernel_fn fn = NULL;
+    void *mem = NULL;
+    size_t mem_size = 0;
+    if (!dsl_menudet_emit_subdag_simd(p, &dag, p->n_inputs, &fn, &mem, &mem_size)) return false;
+
+    mf_plan *plan = (mf_plan *)calloc(1, sizeof(*plan));
+    if (!plan) {
+        dsl_menudet_free_exec_mem(mem, mem_size);
+        return false;
+    }
+    plan->kind = 1;
+    plan->dtype = arg->dtype;
+    plan->elem_size = es;
+    plan->n_inputs = p->n_inputs;
+    plan->tile_n = MF_TILE_BYTES / es;
+    if (plan->tile_n < 16) plan->tile_n = 16;
+    plan->n_tiles = 1;
+    plan->n_stages = 1;
+    plan->reduce_kind = rkind;
+    plan->arg_dtype = arg->dtype;
+    plan->acc_dtype = acc_dtype;
+    plan->out_dtype = ret->dtype;
+
+    mf_stage *st = &plan->stages[0];
+    st->kind = MF_STAGE_ARITH;
+    st->n_stage_inputs = p->n_inputs;
+    for (int k = 0; k < p->n_inputs; k++) {
+        st->input_refs[k] = k;
+        st->input_is_uniform[k] = p->vars.uniform[k];
+        st->input_elem_size[k] = (size_t)rf_elem_size(p->vars.dtypes[k]);
+    }
+    st->fn = fn;
+    st->exec_mem = mem;
+    st->exec_mem_size = mem_size;
+    st->dst_tile = 0;
+
+    p->jit_fused_plan = plan;
+    p->jit_kernel_fn = (me_dsl_jit_kernel_fn)(uintptr_t)1;
+    dsl_tracef("menudet jit reduce fused: kind=%d arg_dtype=%d tile_n=%d nodes=%d",
+               (int)rkind, (int)arg->dtype, plan->tile_n, dag.count);
+    return true;
+}
+
+static int rf_eval_plan(const mf_plan *plan, const void *const *inputs,
+                        void *output, int64_t count, const uint8_t *mask, bool *out_fallback) {
+    if (mask || count == 0) {
+        if (out_fallback) *out_fallback = true;
+        return ME_EVAL_SUCCESS;
+    }
+    MF_ALIGN64 uint8_t tile[MF_TILE_BYTES];
+    const mf_stage *st = &plan->stages[0];
+    const int tile_n = plan->tile_n;
+    const me_reduce_kind rkind = plan->reduce_kind;
+    const me_dtype arg_dt = plan->arg_dtype;
+    const me_dtype acc_dt = plan->acc_dtype;
+
+    float f32_acc = (rkind == ME_REDUCE_PROD) ? 1.0f : 0.0f;
+    double f64_acc = (rkind == ME_REDUCE_PROD) ? 1.0 : 0.0;
+    uint64_t u64_acc = (rkind == ME_REDUCE_PROD) ? 1ULL : 0ULL;
+    uint64_t ext_acc = 0ULL;
+    bool ext_init = false;
+    bool truth = (rkind == ME_REDUCE_ALL);
+
+    for (int64_t off = 0; off < count; off += tile_n) {
+        int n = (int)((count - off < tile_n) ? (count - off) : tile_n);
+        const void *ptrs[ME_MAX_VARS + 1];
+        for (int k = 0; k < st->n_stage_inputs; k++) {
+            ptrs[k] = st->input_is_uniform[k] ? inputs[k] :
+                ((const uint8_t *)inputs[k] + (size_t)off * st->input_elem_size[k]);
+        }
+        ptrs[st->n_stage_inputs] = NULL;
+        if (st->fn(ptrs, tile, (int64_t)n) != 0) return ME_EVAL_ERR_INVALID_ARG;
+
+        if (rkind == ME_REDUCE_ANY || rkind == ME_REDUCE_ALL) {
+            if (!dsl_menudet_truth_reduce(arg_dt, tile, (size_t)n, truth, rkind == ME_REDUCE_ALL, &truth)) {
+                if (out_fallback) *out_fallback = true;
+                return ME_EVAL_SUCCESS;
+            }
+        } else if (rkind == ME_REDUCE_MIN || rkind == ME_REDUCE_MAX) {
+            if (!me_extrema_span(arg_dt, tile, (size_t)n, ext_acc, ext_init, rkind == ME_REDUCE_MIN, &ext_acc)) {
+                if (out_fallback) *out_fallback = true;
+                return ME_EVAL_SUCCESS;
+            }
+            ext_init = true;
+        } else if (acc_dt == ME_FLOAT32) {
+            f32_acc = (rkind == ME_REDUCE_PROD) ? dsl_menudet_prod_f32(f32_acc, tile, (size_t)n) :
+                                                  dsl_menudet_sum_f32(f32_acc, tile, (size_t)n);
+        } else if (acc_dt == ME_FLOAT64) {
+            f64_acc = (rkind == ME_REDUCE_PROD) ? dsl_menudet_prod_f64(f64_acc, tile, (size_t)n) :
+                                                  dsl_menudet_sum_f64(f64_acc, tile, (size_t)n);
+        } else {
+            bool ok = (rkind == ME_REDUCE_PROD) ?
+                dsl_menudet_prod_integer(arg_dt, tile, (size_t)n, u64_acc, true, &u64_acc) :
+                dsl_menudet_sum_integer(arg_dt, tile, (size_t)n, u64_acc, true, &u64_acc);
+            if (!ok) return ME_EVAL_ERR_INVALID_ARG;
+        }
+    }
+
+    if (rkind == ME_REDUCE_ANY || rkind == ME_REDUCE_ALL) {
+        uint8_t b = truth ? 1 : 0;
+        memcpy(output, &b, 1);
+    } else if (rkind == ME_REDUCE_MIN || rkind == ME_REDUCE_MAX) {
+        if (plan->out_dtype == ME_BOOL) {
+            uint8_t b = (ext_acc != 0) ? 1 : 0;
+            memcpy(output, &b, 1);
+        } else {
+            int oes = rf_elem_size(plan->out_dtype);
+            memcpy(output, &ext_acc, (size_t)(oes > 0 ? oes : 8));
+        }
+    } else if (rkind == ME_REDUCE_MEAN) {
+        if (plan->out_dtype == ME_FLOAT32) {
+            float m = f32_acc / (float)count;
+            memcpy(output, &m, 4);
+        } else {
+            double num = (acc_dt == ME_FLOAT64) ? f64_acc :
+                         (acc_dt == ME_UINT64) ? (double)u64_acc : (double)(int64_t)u64_acc;
+            double m = num / (double)count;
+            memcpy(output, &m, 8);
+        }
+    } else if (acc_dt == ME_FLOAT32) {
+        memcpy(output, &f32_acc, 4);
+    } else if (acc_dt == ME_FLOAT64) {
+        memcpy(output, &f64_acc, 8);
+    } else {
+        memcpy(output, &u64_acc, 8);
+    }
+    return ME_EVAL_SUCCESS;
 }
 
 int dsl_menudet_eval_fused_plan(const me_dsl_compiled_program *p,
@@ -467,6 +671,9 @@ int dsl_menudet_eval_fused_plan(const me_dsl_compiled_program *p,
     if (!p || !p->jit_fused_plan) return ME_EVAL_ERR_INVALID_ARG;
     const mf_plan *plan = (const mf_plan *)p->jit_fused_plan;
     if (count < 0) return ME_EVAL_ERR_INVALID_ARG;
+    if (plan->kind == 1) {
+        return rf_eval_plan(plan, inputs, output, count, mask, out_fallback);
+    }
     if (count == 0) return ME_EVAL_SUCCESS;
     /* Keep masked and tiny calls on the interpreter path for exact parity. */
     if (mask || count < 32) {
