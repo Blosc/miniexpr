@@ -848,7 +848,11 @@ static void check_phase_a_coverage(void) {
             if (isnan(fr[i])) assert(isnan(fo[i]));
             else assert(memcmp(&fo[i], &fr[i], 4) == 0);
         }
-        assert(fp_j.flags == fp_r.flags);
+        if (fp_j.flags != fp_r.flags) {
+            fprintf(stderr, "fp_unary flag mismatch ci=%d fp_j=0x%x fp_r=0x%x\n",
+                    ci, fp_j.flags, fp_r.flags);
+            abort();
+        }
         me_kernel_free(k);
     }
     /* FP64 sqrt(fabs(x)) */
@@ -898,7 +902,11 @@ static void check_phase_a_coverage(void) {
             if (isnan(fr[i])) assert(isnan(fo[i]));
             else assert(memcmp(&fo[i], &fr[i], 4) == 0);
         }
-        assert(fp_j.flags == fp_r.flags);
+        if (fp_j.flags != fp_r.flags) {
+            fprintf(stderr, "fp_unary flag mismatch ci=%d fp_j=0x%x fp_r=0x%x\n",
+                    ci, fp_j.flags, fp_r.flags);
+            abort();
+        }
         me_kernel_free(k);
     }
     /* Two-stage clamp with uniform captures (t evaluated unconditionally -> pure SELECTs). */

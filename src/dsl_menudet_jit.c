@@ -3661,6 +3661,7 @@ void dsl_menudet_prepare_jit_constants(me_dsl_compiled_program *p,
     dsl_try_prepare_jit_runtime(p);
 }
 
+#ifndef __EMSCRIPTEN__
 bool dsl_menudet_match_expr_dag(pj_arith_dag *dag, const me_dsl_compiled_program *p,
                                 const me_expr *expr, const char **reason) {
     if (!dag || !p || !expr) {
@@ -4095,6 +4096,14 @@ static bool pj_match_loop_plan(pj_loop_plan *plan, const me_dsl_compiled_program
     plan->vectorizable = vec_ok;
     return true;
 }
+#else
+bool dsl_menudet_match_expr_dag(pj_arith_dag *dag, const me_dsl_compiled_program *p,
+                                const me_expr *expr, const char **reason) {
+    (void)dag; (void)p; (void)expr;
+    if (reason) *reason = "unsupported";
+    return false;
+}
+#endif
 
 bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
 #ifndef __EMSCRIPTEN__

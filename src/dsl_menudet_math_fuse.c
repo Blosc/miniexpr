@@ -9,6 +9,8 @@
 **********************************************************************/
 
 #include "dsl_menudet_simd.h"
+
+#ifndef __EMSCRIPTEN__
 #include "dsl_math_dispatch.h"
 #include "dsl_menudet_expr.h"
 #include "dsl_menudet_reduce.h"
@@ -776,3 +778,33 @@ void dsl_menudet_fused_plan_free(me_dsl_compiled_program *p) {
     mf_plan_destroy((mf_plan *)p->jit_fused_plan);
     p->jit_fused_plan = NULL;
 }
+
+#else
+
+bool dsl_menudet_try_prepare_math_fuse(me_dsl_compiled_program *p) {
+    (void)p;
+    return false;
+}
+
+bool dsl_menudet_try_prepare_reduce_fuse(me_dsl_compiled_program *p) {
+    (void)p;
+    return false;
+}
+
+int dsl_menudet_eval_fused_plan(const me_dsl_compiled_program *p,
+                                const void *const *inputs,
+                                void *output,
+                                int64_t count,
+                                const uint8_t *mask,
+                                const me_eval_params *params,
+                                bool *out_fallback) {
+    (void)p; (void)inputs; (void)output; (void)count; (void)mask; (void)params;
+    if (out_fallback) *out_fallback = true;
+    return ME_EVAL_SUCCESS;
+}
+
+void dsl_menudet_fused_plan_free(me_dsl_compiled_program *p) {
+    (void)p;
+}
+
+#endif
