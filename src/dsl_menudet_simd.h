@@ -24,25 +24,30 @@ typedef enum {
     PJ_ARITH_NODE_VAR,
     PJ_ARITH_NODE_UNIFORM_VAR,
     PJ_ARITH_NODE_UNIFORM_CONVERSION,
-    PJ_ARITH_NODE_INTEGER_WIDEN,
+    PJ_ARITH_NODE_ARRAY_CONVERT,
     PJ_ARITH_NODE_LITERAL,
     PJ_ARITH_NODE_UNARY,
     PJ_ARITH_NODE_BINARY,
-    PJ_ARITH_NODE_COMPARE
+    PJ_ARITH_NODE_COMPARE,
+    PJ_ARITH_NODE_SELECT
 } pj_arith_node_kind;
 
 typedef struct {
     const me_expr *expr;
     pj_arith_node_kind kind;
-    int op;            /* unary: 0=neg; binary: 0=add,1=sub,2=mul,3=div; compare: me_cmp_kind */
-    int left;
-    int right;
+    /* unary: 0=neg, 1=fabs, 2=sqrt, 3=bitnot
+     * binary: 0=add, 1=sub, 2=mul, 3=div, 4=bitand, 5=bitor, 6=bitxor, 7=shl, 8=shr
+     * compare: me_cmp_kind */
+    int op;
+    int left;           /* operand 0 / SELECT true branch */
+    int right;          /* operand 1 / SELECT false branch */
+    int cond;           /* SELECT condition node index (COMPARE), else -1 */
     bool uniform;
     int uses;
     int temp_slot;
     int var_index;
     int scalar_id;
-    me_dtype src_dtype; /* source dtype for PJ_ARITH_NODE_UNIFORM_CONVERSION */
+    me_dtype src_dtype; /* source dtype for UNIFORM_CONVERSION / ARRAY_CONVERT */
     uint64_t lit_bits;  /* exact IEEE-754 bits (float) or 2's-complement bits (int) */
 } pj_arith_node;
 

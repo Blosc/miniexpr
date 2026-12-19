@@ -361,6 +361,17 @@ static void v_fp_neg(x64_buf *b, int dst, int vn, int sign_reg, int sz) {
     e8(b, 0x57);
     emit_modrm_rr(b, dst, sign_reg);
 }
+static void v_fp_abs(x64_buf *b, int dst, int vn, int abs_reg, int sz) {
+    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, vn, dst, 0, abs_reg); /* vandps/vandpd */
+    e8(b, 0x54);
+    emit_modrm_rr(b, dst, abs_reg);
+}
+static void v_fp_sqrt(x64_buf *b, int dst, int vn, int sz, bool vec) {
+    int pp = vec ? (sz == 3 ? 1 : 0) : (sz == 3 ? 3 : 2);
+    emit_vex3(b, 1, 0, vec ? 1 : 0, pp, vec ? 0 : vn, dst, 0, vn);
+    e8(b, 0x51);
+    emit_modrm_rr(b, dst, vn);
+}
 static void v_int_bin(x64_buf *b, int op, int dst, int vn, int vm, int sz) {
     if (op == 0) {
         uint8_t opc = (sz == 0) ? 0xFC : (sz == 1) ? 0xFD : (sz == 2) ? 0xFE : 0xD4;
@@ -380,12 +391,162 @@ static void v_int_bin(x64_buf *b, int op, int dst, int vn, int vm, int sz) {
         emit_vex3(b, 2, 0, 1, 1, vn, dst, 0, vm); /* vpmulld */
         e8(b, 0x40);
         emit_modrm_rr(b, dst, vm);
+    } else if (op == 4) {
+        emit_vex3(b, 1, 0, 1, 1, vn, dst, 0, vm); /* vpand */
+        e8(b, 0xDB);
+        emit_modrm_rr(b, dst, vm);
+    } else if (op == 5) {
+        emit_vex3(b, 1, 0, 1, 1, vn, dst, 0, vm); /* vpor */
+        e8(b, 0xEB);
+        emit_modrm_rr(b, dst, vm);
+    } else if (op == 6) {
+        emit_vex3(b, 1, 0, 1, 1, vn, dst, 0, vm); /* vpxor */
+        e8(b, 0xEF);
+        emit_modrm_rr(b, dst, vm);
     }
+}
+static void v_int_shift_imm(x64_buf *b, int op, int dst, int vn, int sz, uint8_t shift, bool is_unsigned) {
+    uint8_t opc = (sz == 1) ? 0x71 : (sz == 2) ? 0x72 : 0x73;
+    int ext = (op == 7) ? 6 : (is_unsigned ? 2 : 4); /* sll / srl / sra */
+    emit_vex3(b, 1, 0, 1, 1, dst, ext, 0, vn);
+    e8(b, opc);
+    emit_modrm_rr(b, ext, vn);
+    e8(b, shift);
 }
 static void v_pxor(x64_buf *b, int dst, int vn, int vm) {
     emit_vex3(b, 1, 0, 1, 1, vn, dst, 0, vm);
     e8(b, 0xEF);
     emit_modrm_rr(b, dst, vm);
+}
+static void v_pcmpeq_allones(x64_buf *b, int dst) {
+    emit_vex3(b, 1, 0, 1, 1, dst, dst, 0, dst); /* vpcmpeqd dst, dst, dst */
+    e8(b, 0x76);
+    emit_modrm_rr(b, dst, dst);
+}
+static void v_blendv(x64_buf *b, int dst, int t_reg, int f_reg, int cond_reg, bool is_float, int sz) {
+    uint8_t opc = is_float ? (sz == 3 ? 0x4B : 0x4A) : 0x4C; /* vblendvpd / vblendvps / vpblendvb */
+    /* Intel encoding: dst = (cond_msb) ? rm : vvvv -> vvvv=f_reg, rm=t_reg */
+    emit_vex3(b, 3, 0, 1, 1, f_reg, dst, 0, t_reg);
+    e8(b, opc);
+    emit_modrm_rr(b, dst, t_reg);
+    e8(b, (uint8_t)((cond_reg & 0xF) << 4));
+}
+static void v_int_cmp_raw(x64_buf *b, int kind, int dst, int va, int vb, int sz,
+                          bool is_unsigned, int allones_reg, int bias_reg, int tmp_reg) {
+    me_cmp_kind ck = (me_cmp_kind)kind;
+    bool need_gt = (ck != ME_CMP_EQ && ck != ME_CMP_NE);
+    int lhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? vb : va;
+    int rhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? va : vb;
+    bool invert = (ck == ME_CMP_NE || ck == ME_CMP_LE || ck == ME_CMP_GE);
+    if (!need_gt) {
+        if (sz == 3) {
+            emit_vex3(b, 2, 0, 1, 1, lhs, dst, 0, rhs); /* vpcmpeqq */
+            e8(b, 0x29);
+        } else {
+            uint8_t opc = (sz == 0) ? 0x74 : (sz == 1) ? 0x75 : 0x76;
+            emit_vex3(b, 1, 0, 1, 1, lhs, dst, 0, rhs);
+            e8(b, opc);
+        }
+        emit_modrm_rr(b, dst, rhs);
+    } else {
+        int l = lhs, r = rhs;
+        if (is_unsigned) {
+            v_pxor(b, dst, lhs, bias_reg);
+            v_pxor(b, tmp_reg, rhs, bias_reg);
+            l = dst; r = tmp_reg;
+        }
+        if (sz == 3) {
+            emit_vex3(b, 2, 0, 1, 1, l, dst, 0, r); /* vpcmpgtq */
+            e8(b, 0x37);
+        } else {
+            uint8_t opc = (sz == 0) ? 0x64 : (sz == 1) ? 0x65 : 0x66;
+            emit_vex3(b, 1, 0, 1, 1, l, dst, 0, r);
+            e8(b, opc);
+        }
+        emit_modrm_rr(b, dst, r);
+    }
+    if (invert) v_pxor(b, dst, dst, allones_reg);
+}
+static bool v_emit_array_convert(x64_buf *b, int dst, int ptr, int32_t disp,
+                                 me_dtype src, me_dtype dst_dt, bool scalar_lane) {
+    bool dst_f = (dst_dt == ME_FLOAT32 || dst_dt == ME_FLOAT64);
+    int dst_sz = (dst_dt == ME_FLOAT64 || dst_dt == ME_INT64 || dst_dt == ME_UINT64) ? 3 :
+                 (dst_dt == ME_INT16 || dst_dt == ME_UINT16) ? 1 : 2;
+    if (scalar_lane) {
+        if (src == ME_FLOAT32 && dst_dt == ME_FLOAT64) {
+            emit_vex3(b, 1, 0, 0, 2, dst, dst, 0, ptr); /* vcvtss2sd dst, dst, [ptr] */
+            e8(b, 0x5A); emit_modrm_disp(b, dst, ptr, disp);
+            return true;
+        }
+        if (dst_f) {
+            if (disp != 0) {
+                g_mov_rr(b, 11, ptr);
+                g_add_r64_imm(b, 11, disp);
+                return emit_uniform_int_to_fp(b, dst, 11, src, dst_sz == 3 ? 1 : 0);
+            }
+            return emit_uniform_int_to_fp(b, dst, ptr, src, dst_sz == 3 ? 1 : 0);
+        }
+        /* Integer widening scalar: load narrow element into eax and move to xmm */
+        switch (src) {
+            case ME_INT8:   emit_rex(b, 0, 0, 0, ptr); e8(b, 0x0F); e8(b, 0xBE); emit_modrm_disp(b, 0, ptr, disp); break;
+            case ME_UINT8:  emit_rex(b, 0, 0, 0, ptr); e8(b, 0x0F); e8(b, 0xB6); emit_modrm_disp(b, 0, ptr, disp); break;
+            case ME_INT16:  emit_rex(b, 0, 0, 0, ptr); e8(b, 0x0F); e8(b, 0xBF); emit_modrm_disp(b, 0, ptr, disp); break;
+            case ME_UINT16: emit_rex(b, 0, 0, 0, ptr); e8(b, 0x0F); e8(b, 0xB7); emit_modrm_disp(b, 0, ptr, disp); break;
+            case ME_INT32:  emit_rex(b, 1, 0, 0, ptr); e8(b, 0x63); emit_modrm_disp(b, 0, ptr, disp); break; /* movsxd */
+            case ME_UINT32: emit_rex(b, 0, 0, 0, ptr); e8(b, 0x8B); emit_modrm_disp(b, 0, ptr, disp); break;
+            default: return false;
+        }
+        emit_vex3(b, 1, dst_sz == 3 ? 1 : 0, 0, 1, 0, dst, 0, 0);
+        e8(b, 0x6E); emit_modrm_rr(b, dst, 0);
+        return true;
+    }
+    if (src == ME_FLOAT32 && dst_dt == ME_FLOAT64) {
+        emit_vex3(b, 1, 0, 1, 0, 0, dst, 0, ptr); /* vcvtps2pd ymm, [ptr+disp] */
+        e8(b, 0x5A); emit_modrm_disp(b, dst, ptr, disp);
+        return true;
+    }
+    if (src == ME_INT32 && dst_dt == ME_FLOAT32) {
+        emit_vex3(b, 1, 0, 1, 0, 0, dst, 0, ptr); /* vcvtdq2ps ymm, [ptr+disp] */
+        e8(b, 0x5B); emit_modrm_disp(b, dst, ptr, disp);
+        return true;
+    }
+    if (src == ME_INT32 && dst_dt == ME_FLOAT64) {
+        emit_vex3(b, 1, 0, 1, 2, 0, dst, 0, ptr); /* vcvtdq2pd ymm, [ptr+disp] */
+        e8(b, 0xE6); emit_modrm_disp(b, dst, ptr, disp);
+        return true;
+    }
+    if (dst_dt == ME_FLOAT64) {
+        uint8_t opc = 0;
+        switch (src) {
+            case ME_INT8:   opc = 0x21; break; /* vpmovsxbd xmm, [ptr] */
+            case ME_UINT8:  opc = 0x31; break; /* vpmovzxbd xmm, [ptr] */
+            case ME_INT16:  opc = 0x23; break; /* vpmovsxwd xmm, [ptr] */
+            case ME_UINT16: opc = 0x33; break; /* vpmovzxwd xmm, [ptr] */
+            default: return false;
+        }
+        emit_vex3(b, 2, 0, 0, 1, 0, dst, 0, ptr); /* L=0 (xmm) */
+        e8(b, opc); emit_modrm_disp(b, dst, ptr, disp);
+        emit_vex3(b, 1, 0, 1, 2, 0, dst, 0, dst); /* vcvtdq2pd ymm, xmm */
+        e8(b, 0xE6); emit_modrm_rr(b, dst, dst);
+        return true;
+    }
+    uint8_t opc = 0;
+    switch (src) {
+        case ME_INT8:   opc = (dst_sz == 1) ? 0x20 : (dst_sz == 2) ? 0x21 : 0x22; break;
+        case ME_UINT8:  opc = (dst_sz == 1) ? 0x30 : (dst_sz == 2) ? 0x31 : 0x32; break;
+        case ME_INT16:  opc = (dst_sz == 2) ? 0x23 : 0x24; break;
+        case ME_UINT16: opc = (dst_sz == 2) ? 0x33 : 0x34; break;
+        case ME_INT32:  opc = 0x25; break;
+        case ME_UINT32: opc = 0x35; break;
+        default: return false;
+    }
+    emit_vex3(b, 2, 0, 1, 1, 0, dst, 0, ptr); /* vpmovsx*/vpmovzx* ymm, [ptr+disp] */
+    e8(b, opc); emit_modrm_disp(b, dst, ptr, disp);
+    if (dst_dt == ME_FLOAT32) {
+        emit_vex3(b, 1, 0, 1, 0, 0, dst, 0, dst); /* vcvtdq2ps ymm, ymm */
+        e8(b, 0x5B); emit_modrm_rr(b, dst, dst);
+    }
+    return true;
 }
 static void v_load_lit_to_reg(x64_buf *b, int dst, uint64_t bits, bool is_float, int sz) {
     if (sz == 3) {
@@ -434,55 +595,78 @@ static int cmp_kind_to_avx_pred(int kind) {
 }
 
 static void v_emit_cmp_store_vec(x64_buf *b, int kind, int vd, int va, int vb, int tmp,
-                                 int out_ptr, int32_t out_disp, int sz) {
-    int pred = cmp_kind_to_avx_pred(kind);
-    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, va, vd, 0, vb); /* vcmpps/pd */
-    e8(b, 0xC2);
-    emit_modrm_rr(b, vd, vb);
-    e8(b, (uint8_t)pred);
-    if (sz == 2) {
+                                 int out_ptr, int32_t out_disp, bool is_float, int sz,
+                                 bool is_unsigned, int allones_reg, int bias_reg) {
+    if (is_float) {
+        int pred = cmp_kind_to_avx_pred(kind);
+        emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, va, vd, 0, vb); /* vcmpps/pd */
+        e8(b, 0xC2);
+        emit_modrm_rr(b, vd, vb);
+        e8(b, (uint8_t)pred);
+    } else {
+        v_int_cmp_raw(b, kind, vd, va, vb, sz, is_unsigned, allones_reg, bias_reg, tmp);
+    }
+    if (sz == 0) {
+        /* 32 lanes -> 32 bytes: mask 0xFF/0x00 -> 0x01/0x00 using vpsrlw + vpand 0x01 */
+        emit_vex3(b, 1, 0, 1, 1, tmp, 2, 0, allones_reg); /* vpsrlw tmp, allones, 15 -> 0x0001 */
+        e8(b, 0x71); emit_modrm_rr(b, 2, allones_reg); e8(b, 15);
+        /* vpackuswb tmp, tmp, tmp -> 0x01 per byte */
+        emit_vex3(b, 1, 0, 1, 1, tmp, tmp, 0, tmp);
+        e8(b, 0x67); emit_modrm_rr(b, tmp, tmp);
+        v_int_bin(b, 4, vd, vd, tmp, 0);
+        v_store_ymm_disp(b, out_ptr, out_disp, vd);
+    } else if (sz == 1) {
+        /* 16 lanes -> 16 bytes: vpsrlw vd, vd, 15 */
+        emit_vex3(b, 1, 0, 1, 1, vd, 2, 0, vd);
+        e8(b, 0x71); emit_modrm_rr(b, 2, vd); e8(b, 15);
+        emit_vex3(b, 3, 0, 1, 1, 0, vd, 0, tmp);
+        e8(b, 0x39); emit_modrm_rr(b, vd, tmp); e8(b, 1);
+        emit_vex3(b, 1, 0, 0, 1, vd, vd, 0, tmp);
+        e8(b, 0x63); emit_modrm_rr(b, vd, tmp);
+        emit_vex3(b, 1, 0, 0, 2, 0, vd, 0, out_ptr); /* vmovdqu [out_ptr+out_disp], vd_x */
+        e8(b, 0x7F); emit_modrm_disp(b, vd, out_ptr, out_disp);
+    } else if (sz == 2) {
         /* vpsrld vd, vd, 31 */
         emit_vex3(b, 1, 0, 1, 1, vd, 2, 0, vd);
         e8(b, 0x72); emit_modrm_rr(b, 2, vd); e8(b, 31);
-        /* vextracti128 tmp, vd, 1 */
         emit_vex3(b, 3, 0, 1, 1, 0, vd, 0, tmp);
         e8(b, 0x39); emit_modrm_rr(b, vd, tmp); e8(b, 1);
-        /* vpackssdw vd_x, vd_x, tmp_x */
         emit_vex3(b, 1, 0, 0, 1, vd, vd, 0, tmp);
         e8(b, 0x6B); emit_modrm_rr(b, vd, tmp);
-        /* vpacksswb vd_x, vd_x, vd_x */
         emit_vex3(b, 1, 0, 0, 1, vd, vd, 0, vd);
         e8(b, 0x63); emit_modrm_rr(b, vd, vd);
-        /* vmovq [out_ptr + out_disp], vd_x */
         emit_vex3(b, 1, 0, 0, 1, 0, vd, 0, out_ptr);
         e8(b, 0xD6); emit_modrm_disp(b, vd, out_ptr, out_disp);
     } else {
-        /* FP64: 4 lanes -> 4 bytes. vpsrlq vd, vd, 63 */
+        /* FP64/I64: 4 lanes -> 4 bytes. vpsrlq vd, vd, 63 */
         emit_vex3(b, 1, 0, 1, 1, vd, 2, 0, vd);
         e8(b, 0x73); emit_modrm_rr(b, 2, vd); e8(b, 63);
-        /* vextracti128 tmp, vd, 1 */
         emit_vex3(b, 3, 0, 1, 1, 0, vd, 0, tmp);
         e8(b, 0x39); emit_modrm_rr(b, vd, tmp); e8(b, 1);
-        /* vpshufps vd_x, vd_x, tmp_x, 0x88 (pick low 32b of each 64b lane) */
         emit_vex3(b, 1, 0, 0, 0, vd, vd, 0, tmp);
         e8(b, 0xC6); emit_modrm_rr(b, vd, tmp); e8(b, 0x88);
-        /* vpackssdw vd_x, vd_x, vd_x */
         emit_vex3(b, 1, 0, 0, 1, vd, vd, 0, vd);
         e8(b, 0x6B); emit_modrm_rr(b, vd, vd);
-        /* vpacksswb vd_x, vd_x, vd_x */
         emit_vex3(b, 1, 0, 0, 1, vd, vd, 0, vd);
         e8(b, 0x63); emit_modrm_rr(b, vd, vd);
-        /* vmovd [out_ptr + out_disp], vd_x */
         emit_vex3(b, 1, 0, 0, 1, 0, vd, 0, out_ptr);
         e8(b, 0x7E); emit_modrm_disp(b, vd, out_ptr, out_disp);
     }
 }
 
 static void v_emit_cmp_store_scalar(x64_buf *b, int kind, int va, int vb,
-                                    int out_ptr, bool indexed, int idx, int sz) {
-    /* vucomiss/sd is quiet on qNaN and raises IE on sNaN.
-     * Unordered (NaN): ZF=1, PF=1, CF=1. Swap operands for LT/LE so seta/setae
-     * yield 0 on NaN without extra branches. */
+                                    int out_ptr, bool indexed, int idx,
+                                    bool is_float, int sz, bool is_unsigned,
+                                    int allones_reg, int bias_reg, int dst_reg, int tmp_reg) {
+    if (!is_float) {
+        v_int_cmp_raw(b, kind, dst_reg, va, vb, sz, is_unsigned, allones_reg, bias_reg, tmp_reg);
+        emit_vex3(b, 1, 0, 0, 1, 0, dst_reg, 0, 0); /* vmovd eax, xmm */
+        e8(b, 0x7E); emit_modrm_rr(b, dst_reg, 0);
+        e8(b, 0x24); e8(b, 0x01); /* and al, 1 */
+        if (indexed) g_store_u8_sib(b, out_ptr, idx, 0);
+        else g_store_u8_disp(b, out_ptr, 0, 0);
+        return;
+    }
     me_cmp_kind ck = (me_cmp_kind)kind;
     int lhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? vb : va;
     int rhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? va : vb;
@@ -528,23 +712,77 @@ static void ymm_free(uint32_t *free_mask, int r) {
     if (r >= 0 && r < AVX2_MAX_YMM) *free_mask |= (1U << r);
 }
 
+static bool is_unsigned_int_dtype(me_dtype d) {
+    return d == ME_UINT8 || d == ME_UINT16 || d == ME_UINT32 || d == ME_UINT64;
+}
+
+static void avx2_node_uses(const pj_arith_node *n, int *rem_uses) {
+    if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) {
+        rem_uses[n->left]++;
+    } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        if (n->left >= 0) rem_uses[n->left]++;
+        if (n->op < 7 && n->right >= 0) rem_uses[n->right]++;
+    } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+        if (n->left >= 0) rem_uses[n->left]++;
+        if (n->right >= 0) rem_uses[n->right]++;
+    } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+        if (n->cond >= 0) rem_uses[n->cond]++;
+        if (n->left >= 0) rem_uses[n->left]++;
+        if (n->right >= 0) rem_uses[n->right]++;
+    }
+}
+
+typedef struct {
+    int sign_reg;
+    int abs_reg;
+    int zero_reg;
+    int allones_reg;
+    int bias_reg;
+    int cmp_tmp;
+} avx2_const_regs;
+
+static uint32_t avx2_reserved_mask(const avx2_const_regs *cr, const pj_arith_dag *dag,
+                                   const int *needed_uni, const uint8_t *uni_reg) {
+    uint32_t mask = (1U << AVX2_MAX_YMM) - 1U;
+    if (cr->sign_reg >= 0) mask &= ~(1U << cr->sign_reg);
+    if (cr->abs_reg >= 0) mask &= ~(1U << cr->abs_reg);
+    if (cr->zero_reg >= 0) mask &= ~(1U << cr->zero_reg);
+    if (cr->allones_reg >= 0) mask &= ~(1U << cr->allones_reg);
+    if (cr->bias_reg >= 0) mask &= ~(1U << cr->bias_reg);
+    if (cr->cmp_tmp >= 0) mask &= ~(1U << cr->cmp_tmp);
+    for (int i = 0; i < dag->count; i++) {
+        if (needed_uni[i]) mask &= ~(1U << uni_reg[i]);
+    }
+    return mask;
+}
+
 static bool emit_uniform_init(x64_buf *b, const pj_arith_dag *dag, bool is_float, int sz,
                               const int *needed_uni, const uint8_t *uni_reg,
-                              int sign_reg, int zero_reg, bool do_broadcast) {
+                              const avx2_const_regs *cr, bool do_broadcast) {
     int is_f64 = (sz == 3) ? 1 : 0;
-    uint32_t free_mask = (1U << AVX2_MAX_YMM) - 1U;
-    if (sign_reg >= 0) free_mask &= ~(1U << sign_reg);
-    if (zero_reg >= 0) free_mask &= ~(1U << zero_reg);
-    for (int i = 0; i < dag->count; i++) {
-        if (needed_uni[i]) free_mask &= ~(1U << uni_reg[i]);
-    }
-    if (sign_reg >= 0) {
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
+    uint32_t free_mask = avx2_reserved_mask(cr, dag, needed_uni, uni_reg);
+    if (cr->sign_reg >= 0) {
         uint64_t sbits = is_f64 ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000);
-        v_load_lit_to_reg(b, sign_reg, sbits, true, sz);
-        if (do_broadcast) v_broadcast(b, sign_reg, sign_reg, true, sz);
+        v_load_lit_to_reg(b, cr->sign_reg, sbits, true, sz);
+        if (do_broadcast) v_broadcast(b, cr->sign_reg, cr->sign_reg, true, sz);
     }
-    if (zero_reg >= 0) {
-        v_pxor(b, zero_reg, zero_reg, zero_reg);
+    if (cr->abs_reg >= 0) {
+        uint64_t abits = is_f64 ? UINT64_C(0x7FFFFFFFFFFFFFFF) : UINT64_C(0x7FFFFFFF);
+        v_load_lit_to_reg(b, cr->abs_reg, abits, true, sz);
+        if (do_broadcast) v_broadcast(b, cr->abs_reg, cr->abs_reg, true, sz);
+    }
+    if (cr->zero_reg >= 0) {
+        v_pxor(b, cr->zero_reg, cr->zero_reg, cr->zero_reg);
+    }
+    if (cr->allones_reg >= 0) {
+        v_pcmpeq_allones(b, cr->allones_reg);
+    }
+    if (cr->bias_reg >= 0) {
+        uint64_t bbits = (sz == 0) ? 0x80ULL : (sz == 1) ? 0x8000ULL :
+                         (sz == 2) ? 0x80000000ULL : UINT64_C(0x8000000000000000);
+        v_load_lit_to_reg(b, cr->bias_reg, bbits, false, sz);
+        v_broadcast(b, cr->bias_reg, cr->bias_reg, false, sz);
     }
 
     int rem_uni[ME_PJ_ARITH_MAX_NODES] = {0};
@@ -555,11 +793,7 @@ static bool emit_uniform_init(x64_buf *b, const pj_arith_dag *dag, bool is_float
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (!n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uni[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uni[n->left]++;
-            if (n->right >= 0) rem_uni[n->right]++;
-        }
+        avx2_node_uses(n, rem_uni);
     }
 
     for (int i = 0; i < dag->count; i++) {
@@ -581,24 +815,54 @@ static bool emit_uniform_init(x64_buf *b, const pj_arith_dag *dag, bool is_float
         } else if (n->kind == PJ_ARITH_NODE_UNIFORM_VAR) {
             g_load_r64_disp(b, 0, 7, n->var_index * 8);
             v_load_elem(b, dst, 0, sz, false, 0);
+            if (!is_float) v_broadcast(b, dst, dst, false, sz);
         } else if (n->kind == PJ_ARITH_NODE_UNIFORM_CONVERSION) {
             if (!is_float) return false;
             g_load_r64_disp(b, 0, 7, n->var_index * 8);
             if (!emit_uniform_int_to_fp(b, dst, 0, n->src_dtype, is_f64)) return false;
         } else if (n->kind == PJ_ARITH_NODE_UNARY) {
-            if (is_float) v_fp_neg(b, dst, reg_of[n->left], sign_reg, sz);
-            else v_int_bin(b, 1, dst, zero_reg, reg_of[n->left], sz);
+            if (is_float) {
+                if (n->op == 0) v_fp_neg(b, dst, reg_of[n->left], cr->sign_reg, sz);
+                else if (n->op == 1) v_fp_abs(b, dst, reg_of[n->left], cr->abs_reg, sz);
+                else if (n->op == 2) v_fp_sqrt(b, dst, reg_of[n->left], sz, false);
+                else return false;
+            } else {
+                if (n->op == 0) v_int_bin(b, 1, dst, cr->zero_reg, reg_of[n->left], sz);
+                else if (n->op == 3) v_pxor(b, dst, reg_of[n->left], cr->allones_reg);
+                else return false;
+            }
         } else if (n->kind == PJ_ARITH_NODE_BINARY) {
             if (is_float) v_fp_bin(b, n->op, dst, reg_of[n->left], reg_of[n->right], sz, false);
+            else if (n->op >= 7) v_int_shift_imm(b, n->op, dst, reg_of[n->left], sz, (uint8_t)n->lit_bits, is_unsigned);
             else v_int_bin(b, n->op, dst, reg_of[n->left], reg_of[n->right], sz);
+        } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+            if (is_float) {
+                int pred = cmp_kind_to_avx_pred(n->op);
+                emit_vex3(b, 1, 0, 0, sz == 3 ? 1 : 0, reg_of[n->left], dst, 0, reg_of[n->right]);
+                e8(b, 0xC2); emit_modrm_rr(b, dst, reg_of[n->right]); e8(b, (uint8_t)pred);
+            } else {
+                int s = ymm_alloc(&free_mask);
+                if (s < 0) return false;
+                v_int_cmp_raw(b, n->op, dst, reg_of[n->left], reg_of[n->right], sz,
+                              is_unsigned, cr->allones_reg, cr->bias_reg, s);
+                ymm_free(&free_mask, s);
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            v_blendv(b, dst, reg_of[n->left], reg_of[n->right], reg_of[n->cond], is_float, sz);
         } else {
             return false;
         }
         if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) {
             if (--rem_uni[n->left] == 0 && is_temp[n->left]) ymm_free(&free_mask, reg_of[n->left]);
-        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
             if (n->left >= 0 && --rem_uni[n->left] == 0 && is_temp[n->left]) ymm_free(&free_mask, reg_of[n->left]);
-            if (n->right >= 0 && --rem_uni[n->right] == 0 && is_temp[n->right]) ymm_free(&free_mask, reg_of[n->right]);
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) &&
+                n->right >= 0 && --rem_uni[n->right] == 0 && is_temp[n->right]) ymm_free(&free_mask, reg_of[n->right]);
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            int kids[3] = {n->cond, n->left, n->right};
+            for (int k = 0; k < 3; k++) {
+                if (kids[k] >= 0 && --rem_uni[kids[k]] == 0 && is_temp[kids[k]]) ymm_free(&free_mask, reg_of[kids[k]]);
+            }
         }
     }
     if (do_broadcast) {
@@ -611,32 +875,29 @@ static bool emit_uniform_init(x64_buf *b, const pj_arith_dag *dag, bool is_float
 
 static bool emit_scalar_body(x64_buf *b, const pj_arith_dag *dag, bool is_float, int sz,
                              const int *needed_uni, const uint8_t *uni_reg,
-                             int sign_reg, int zero_reg, const int *in_reg_of_var,
+                             const avx2_const_regs *cr, const int *in_reg_of_var,
                              int idx_reg, bool indexed) {
-    uint32_t free_mask = (1U << AVX2_MAX_YMM) - 1U;
-    if (sign_reg >= 0) free_mask &= ~(1U << sign_reg);
-    if (zero_reg >= 0) free_mask &= ~(1U << zero_reg);
-    for (int i = 0; i < dag->count; i++) {
-        if (needed_uni[i]) free_mask &= ~(1U << uni_reg[i]);
-    }
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
+    uint32_t free_mask = avx2_reserved_mask(cr, dag, needed_uni, uni_reg);
     int rem_uses[ME_PJ_ARITH_MAX_NODES] = {0};
     int reg_of[ME_PJ_ARITH_MAX_NODES];
     memset(reg_of, -1, sizeof(reg_of));
     rem_uses[dag->root] = 1;
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
-        if (n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uses[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uses[n->left]++;
-            if (n->right >= 0) rem_uses[n->right]++;
-        }
+        if (!n->uniform) avx2_node_uses(n, rem_uses);
     }
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (n->uniform) { reg_of[i] = needed_uni[i] ? uni_reg[i] : 0; continue; }
-        if (n->kind == PJ_ARITH_NODE_COMPARE) {
-            v_emit_cmp_store_scalar(b, n->op, reg_of[n->left], reg_of[n->right], 6, indexed, idx_reg, sz);
+        if (n->kind == PJ_ARITH_NODE_COMPARE && i == dag->root) {
+            int d = ymm_alloc(&free_mask);
+            int t = ymm_alloc(&free_mask);
+            if (d < 0 || t < 0) return false;
+            v_emit_cmp_store_scalar(b, n->op, reg_of[n->left], reg_of[n->right], 6, indexed, idx_reg,
+                                    is_float, sz, is_unsigned, cr->allones_reg, cr->bias_reg, d, t);
+            ymm_free(&free_mask, t);
+            ymm_free(&free_mask, d);
             return true;
         }
         int dst = ymm_alloc(&free_mask);
@@ -644,20 +905,63 @@ static bool emit_scalar_body(x64_buf *b, const pj_arith_dag *dag, bool is_float,
         reg_of[i] = dst;
         if (n->kind == PJ_ARITH_NODE_VAR) {
             v_load_elem(b, dst, in_reg_of_var[n->var_index], sz, indexed, idx_reg);
+        } else if (n->kind == PJ_ARITH_NODE_ARRAY_CONVERT) {
+            int gpreg = in_reg_of_var[n->var_index];
+            int src_eb = (n->src_dtype == ME_INT8 || n->src_dtype == ME_UINT8) ? 1 :
+                         (n->src_dtype == ME_INT16 || n->src_dtype == ME_UINT16) ? 2 : 4;
+            if (indexed) {
+                /* rax = idx * src_eb + gpreg */
+                g_mov_rr(b, 0, idx_reg);
+                if (src_eb == 2) { emit_rex(b, 1, 0, 0, 0); e8(b, 0xC1); emit_modrm_rr(b, 4, 0); e8(b, 1); }
+                else if (src_eb == 4) { emit_rex(b, 1, 0, 0, 0); e8(b, 0xC1); emit_modrm_rr(b, 4, 0); e8(b, 2); }
+                emit_rex(b, 1, gpreg, 0, 0); e8(b, 0x01); emit_modrm_rr(b, gpreg, 0);
+                if (!v_emit_array_convert(b, dst, 0, 0, n->src_dtype, dag->dtype, true)) return false;
+            } else {
+                if (!v_emit_array_convert(b, dst, gpreg, 0, n->src_dtype, dag->dtype, true)) return false;
+            }
         } else if (n->kind == PJ_ARITH_NODE_UNARY) {
-            if (is_float) v_fp_neg(b, dst, reg_of[n->left], sign_reg, sz);
-            else v_int_bin(b, 1, dst, zero_reg, reg_of[n->left], sz);
+            if (is_float) {
+                if (n->op == 0) v_fp_neg(b, dst, reg_of[n->left], cr->sign_reg, sz);
+                else if (n->op == 1) v_fp_abs(b, dst, reg_of[n->left], cr->abs_reg, sz);
+                else if (n->op == 2) v_fp_sqrt(b, dst, reg_of[n->left], sz, false);
+                else return false;
+            } else {
+                if (n->op == 0) v_int_bin(b, 1, dst, cr->zero_reg, reg_of[n->left], sz);
+                else if (n->op == 3) v_pxor(b, dst, reg_of[n->left], cr->allones_reg);
+                else return false;
+            }
         } else if (n->kind == PJ_ARITH_NODE_BINARY) {
             if (is_float) v_fp_bin(b, n->op, dst, reg_of[n->left], reg_of[n->right], sz, false);
+            else if (n->op >= 7) v_int_shift_imm(b, n->op, dst, reg_of[n->left], sz, (uint8_t)n->lit_bits, is_unsigned);
             else v_int_bin(b, n->op, dst, reg_of[n->left], reg_of[n->right], sz);
+        } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+            if (is_float) {
+                int pred = cmp_kind_to_avx_pred(n->op);
+                emit_vex3(b, 1, 0, 0, sz == 3 ? 1 : 0, reg_of[n->left], dst, 0, reg_of[n->right]);
+                e8(b, 0xC2); emit_modrm_rr(b, dst, reg_of[n->right]); e8(b, (uint8_t)pred);
+            } else {
+                int t = ymm_alloc(&free_mask);
+                if (t < 0) return false;
+                v_int_cmp_raw(b, n->op, dst, reg_of[n->left], reg_of[n->right], sz,
+                              is_unsigned, cr->allones_reg, cr->bias_reg, t);
+                ymm_free(&free_mask, t);
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            v_blendv(b, dst, reg_of[n->left], reg_of[n->right], reg_of[n->cond], is_float, sz);
         } else {
             return false;
         }
         if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform) {
             if (--rem_uses[n->left] == 0) ymm_free(&free_mask, reg_of[n->left]);
-        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
             if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0) ymm_free(&free_mask, reg_of[n->left]);
-            if (!dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) ymm_free(&free_mask, reg_of[n->right]);
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) &&
+                !dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) ymm_free(&free_mask, reg_of[n->right]);
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            int kids[3] = {n->cond, n->left, n->right};
+            for (int k = 0; k < 3; k++) {
+                if (!dag->nodes[kids[k]].uniform && --rem_uses[kids[k]] == 0) ymm_free(&free_mask, reg_of[kids[k]]);
+            }
         }
     }
     v_store_elem(b, reg_of[dag->root], 6, sz, indexed, idx_reg);
@@ -666,45 +970,44 @@ static bool emit_scalar_body(x64_buf *b, const pj_arith_dag *dag, bool is_float,
 
 static bool emit_vec_body(x64_buf *b, const pj_arith_dag *dag, bool is_float, int sz, int unroll,
                           const int *needed_uni, const uint8_t *uni_reg,
-                          int sign_reg, int zero_reg, int cmp_tmp,
-                          const int *in_reg_of_var, bool is_compare) {
-    uint32_t free_mask = (1U << AVX2_MAX_YMM) - 1U;
-    if (sign_reg >= 0) free_mask &= ~(1U << sign_reg);
-    if (zero_reg >= 0) free_mask &= ~(1U << zero_reg);
-    if (cmp_tmp >= 0) free_mask &= ~(1U << cmp_tmp);
-    for (int i = 0; i < dag->count; i++) {
-        if (needed_uni[i]) free_mask &= ~(1U << uni_reg[i]);
-    }
+                          const avx2_const_regs *cr, const int *in_reg_of_var, bool is_compare) {
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
+    uint32_t free_mask = avx2_reserved_mask(cr, dag, needed_uni, uni_reg);
     int rem_uses[ME_PJ_ARITH_MAX_NODES] = {0};
-    int regs[ME_PJ_ARITH_MAX_NODES][2];
+    int regs[ME_PJ_ARITH_MAX_NODES][4];
     for (int i = 0; i < dag->count; i++) {
-        for (int u = 0; u < 2; u++) regs[i][u] = needed_uni[i] ? uni_reg[i] : -1;
+        for (int u = 0; u < 4; u++) regs[i][u] = needed_uni[i] ? uni_reg[i] : -1;
     }
     rem_uses[dag->root] = 1;
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
-        if (n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uses[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uses[n->left]++;
-            if (n->right >= 0) rem_uses[n->right]++;
-        }
+        if (!n->uniform) avx2_node_uses(n, rem_uses);
     }
     int lanes = 32 / (1 << sz);
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (n->uniform) continue;
-        /* Reclaim a dying left/right child in-place so deep trees fit easily in 16 YMMs. */
-        bool reused_left = false, reused_right = false;
+        bool reused_left = false, reused_right = false, reused_cond = false;
         if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
             reused_left = true;
             for (int u = 0; u < unroll; u++) regs[i][u] = regs[n->left][u];
-        } else if (n->kind == PJ_ARITH_NODE_BINARY && !dag->nodes[n->left].uniform && rem_uses[n->left] == 1 && n->left != n->right) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1 && n->left != n->right) {
             reused_left = true;
             for (int u = 0; u < unroll; u++) regs[i][u] = regs[n->left][u];
-        } else if (n->kind == PJ_ARITH_NODE_BINARY && !dag->nodes[n->right].uniform && rem_uses[n->right] == 1 && n->left != n->right) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->right].uniform && rem_uses[n->right] == 1 && n->left != n->right) {
             reused_right = true;
             for (int u = 0; u < unroll; u++) regs[i][u] = regs[n->right][u];
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op >= 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
+            reused_left = true;
+            for (int u = 0; u < unroll; u++) regs[i][u] = regs[n->left][u];
+        } else if (n->kind == PJ_ARITH_NODE_SELECT &&
+                   !dag->nodes[n->cond].uniform && rem_uses[n->cond] == 1 &&
+                   n->cond != n->left && n->cond != n->right) {
+            reused_cond = true;
+            for (int u = 0; u < unroll; u++) regs[i][u] = regs[n->cond][u];
         } else {
             for (int u = 0; u < unroll; u++) {
                 int r = ymm_alloc(&free_mask);
@@ -716,22 +1019,58 @@ static bool emit_vec_body(x64_buf *b, const pj_arith_dag *dag, bool is_float, in
             for (int u = 0; u < unroll; u++) {
                 v_load_ymm_disp(b, regs[i][u], in_reg_of_var[n->var_index], u * 32);
             }
+        } else if (n->kind == PJ_ARITH_NODE_ARRAY_CONVERT) {
+            int src_eb = (n->src_dtype == ME_INT8 || n->src_dtype == ME_UINT8) ? 1 :
+                         (n->src_dtype == ME_INT16 || n->src_dtype == ME_UINT16) ? 2 : 4;
+            int step_bytes = lanes * src_eb;
+            for (int u = 0; u < unroll; u++) {
+                if (!v_emit_array_convert(b, regs[i][u], in_reg_of_var[n->var_index],
+                                          u * step_bytes, n->src_dtype, dag->dtype, false)) {
+                    return false;
+                }
+            }
         } else if (n->kind == PJ_ARITH_NODE_UNARY) {
             for (int u = 0; u < unroll; u++) {
-                if (is_float) v_fp_neg(b, regs[i][u], regs[n->left][u], sign_reg, sz);
-                else v_int_bin(b, 1, regs[i][u], zero_reg, regs[n->left][u], sz);
+                if (is_float) {
+                    if (n->op == 0) v_fp_neg(b, regs[i][u], regs[n->left][u], cr->sign_reg, sz);
+                    else if (n->op == 1) v_fp_abs(b, regs[i][u], regs[n->left][u], cr->abs_reg, sz);
+                    else if (n->op == 2) v_fp_sqrt(b, regs[i][u], regs[n->left][u], sz, true);
+                    else return false;
+                } else {
+                    if (n->op == 0) v_int_bin(b, 1, regs[i][u], cr->zero_reg, regs[n->left][u], sz);
+                    else if (n->op == 3) v_pxor(b, regs[i][u], regs[n->left][u], cr->allones_reg);
+                    else return false;
+                }
             }
         } else if (n->kind == PJ_ARITH_NODE_BINARY) {
             for (int u = 0; u < unroll; u++) {
                 if (is_float) v_fp_bin(b, n->op, regs[i][u], regs[n->left][u], regs[n->right][u], sz, true);
+                else if (n->op >= 7) v_int_shift_imm(b, n->op, regs[i][u], regs[n->left][u], sz, (uint8_t)n->lit_bits, is_unsigned);
                 else v_int_bin(b, n->op, regs[i][u], regs[n->left][u], regs[n->right][u], sz);
             }
         } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
-            for (int u = 0; u < unroll; u++) {
-                v_emit_cmp_store_vec(b, n->op, regs[i][u], regs[n->left][u], regs[n->right][u],
-                                     cmp_tmp, 6, u * lanes, sz);
+            if (i == dag->root) {
+                for (int u = 0; u < unroll; u++) {
+                    v_emit_cmp_store_vec(b, n->op, regs[i][u], regs[n->left][u], regs[n->right][u],
+                                         cr->cmp_tmp, 6, u * lanes, is_float, sz, is_unsigned,
+                                         cr->allones_reg, cr->bias_reg);
+                }
+                return true;
             }
-            return true;
+            for (int u = 0; u < unroll; u++) {
+                if (is_float) {
+                    int pred = cmp_kind_to_avx_pred(n->op);
+                    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, regs[n->left][u], regs[i][u], 0, regs[n->right][u]);
+                    e8(b, 0xC2); emit_modrm_rr(b, regs[i][u], regs[n->right][u]); e8(b, (uint8_t)pred);
+                } else {
+                    v_int_cmp_raw(b, n->op, regs[i][u], regs[n->left][u], regs[n->right][u], sz,
+                                  is_unsigned, cr->allones_reg, cr->bias_reg, cr->cmp_tmp);
+                }
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            for (int u = 0; u < unroll; u++) {
+                v_blendv(b, regs[i][u], regs[n->left][u], regs[n->right][u], regs[n->cond][u], is_float, sz);
+            }
         } else {
             return false;
         }
@@ -740,18 +1079,31 @@ static bool emit_vec_body(x64_buf *b, const pj_arith_dag *dag, bool is_float, in
             if (!reused_left && rem_uses[n->left] == 0) {
                 for (int u = 0; u < unroll; u++) ymm_free(&free_mask, regs[n->left][u]);
             }
-        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
             if (!dag->nodes[n->left].uniform) {
                 rem_uses[n->left]--;
                 if (!reused_left && rem_uses[n->left] == 0) {
                     for (int u = 0; u < unroll; u++) ymm_free(&free_mask, regs[n->left][u]);
                 }
             }
-            if (!dag->nodes[n->right].uniform) {
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) && !dag->nodes[n->right].uniform) {
                 rem_uses[n->right]--;
                 if (!reused_right && rem_uses[n->right] == 0) {
                     for (int u = 0; u < unroll; u++) ymm_free(&free_mask, regs[n->right][u]);
                 }
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            if (!dag->nodes[n->cond].uniform) {
+                rem_uses[n->cond]--;
+                if (!reused_cond && rem_uses[n->cond] == 0) {
+                    for (int u = 0; u < unroll; u++) ymm_free(&free_mask, regs[n->cond][u]);
+                }
+            }
+            if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0) {
+                for (int u = 0; u < unroll; u++) ymm_free(&free_mask, regs[n->left][u]);
+            }
+            if (!dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) {
+                for (int u = 0; u < unroll; u++) ymm_free(&free_mask, regs[n->right][u]);
             }
         }
     }
@@ -771,24 +1123,28 @@ static int compute_peak_live_inplace(const pj_arith_dag *dag) {
     rem_uses[dag->root] = 1;
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
-        if (n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uses[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uses[n->left]++;
-            if (n->right >= 0) rem_uses[n->right]++;
-        }
+        if (!n->uniform) avx2_node_uses(n, rem_uses);
     }
     int used = 0, peak = 0;
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (n->uniform) continue;
-        bool rl = false, rr = false;
+        bool rl = false, rr = false, rc = false;
         if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
             rl = true; regs[i] = regs[n->left];
-        } else if (n->kind == PJ_ARITH_NODE_BINARY && !dag->nodes[n->left].uniform && rem_uses[n->left] == 1 && n->left != n->right) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1 && n->left != n->right) {
             rl = true; regs[i] = regs[n->left];
-        } else if (n->kind == PJ_ARITH_NODE_BINARY && !dag->nodes[n->right].uniform && rem_uses[n->right] == 1 && n->left != n->right) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->right].uniform && rem_uses[n->right] == 1 && n->left != n->right) {
             rr = true; regs[i] = regs[n->right];
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op >= 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
+            rl = true; regs[i] = regs[n->left];
+        } else if (n->kind == PJ_ARITH_NODE_SELECT &&
+                   !dag->nodes[n->cond].uniform && rem_uses[n->cond] == 1 &&
+                   n->cond != n->left && n->cond != n->right) {
+            rc = true; regs[i] = regs[n->cond];
         } else {
             int r = ymm_alloc(&free_mask);
             if (r < 0) return 999;
@@ -804,9 +1160,20 @@ static int compute_peak_live_inplace(const pj_arith_dag *dag) {
                 rem_uses[n->left]--;
                 if (!rl && rem_uses[n->left] == 0) { ymm_free(&free_mask, regs[n->left]); used--; }
             }
-            if (!dag->nodes[n->right].uniform) {
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) && !dag->nodes[n->right].uniform) {
                 rem_uses[n->right]--;
                 if (!rr && rem_uses[n->right] == 0) { ymm_free(&free_mask, regs[n->right]); used--; }
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            if (!dag->nodes[n->cond].uniform) {
+                rem_uses[n->cond]--;
+                if (!rc && rem_uses[n->cond] == 0) { ymm_free(&free_mask, regs[n->cond]); used--; }
+            }
+            if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0) {
+                ymm_free(&free_mask, regs[n->left]); used--;
+            }
+            if (!dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) {
+                ymm_free(&free_mask, regs[n->right]); used--;
             }
         }
     }
@@ -870,7 +1237,8 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     if (!dtype_avx2_info(dag->dtype, &is_float, &sz)) return false;
     if (dag->count <= 0 || dag->root < 0 || dag->root >= dag->count) return false;
     bool is_compare = (dag->nodes[dag->root].kind == PJ_ARITH_NODE_COMPARE);
-    if (is_compare && (!is_float || dag->nodes[dag->root].uniform)) return false;
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
+    if (is_compare && dag->nodes[dag->root].uniform) return false;
     if (!is_compare && dag->nodes[dag->root].uniform) return false;
     if (is_compare && cmp_kind_to_avx_pred(dag->nodes[dag->root].op) < 0) return false;
 
@@ -879,11 +1247,13 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     int out_elem_bytes = is_compare ? 1 : elem_bytes;
 
     int array_vars[AVX2_MAX_ARRAY_INPUTS];
+    int array_elem_bytes[AVX2_MAX_ARRAY_INPUTS];
     int in_reg_of_var[ME_MAX_VARS];
     for (int i = 0; i < ME_MAX_VARS; i++) in_reg_of_var[i] = -1;
     int n_array = 0;
     int needed_uni[ME_PJ_ARITH_MAX_NODES] = {0};
-    bool need_fp_sign = false, need_int_zero = false;
+    bool need_fp_sign = false, need_fp_abs = false, need_int_zero = false;
+    bool need_allones = false, need_bias = false, need_cmp_tmp = false;
 
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
@@ -893,6 +1263,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
                 if (in_reg_of_var[n->var_index] < 0) {
                     if (n_array >= AVX2_MAX_ARRAY_INPUTS) return false;
                     in_reg_of_var[n->var_index] = AVX2_IN_GPREGS[n_array];
+                    array_elem_bytes[n_array] = elem_bytes;
                     array_vars[n_array++] = n->var_index;
                 }
                 break;
@@ -907,29 +1278,97 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
                     n->src_dtype != ME_INT32 && n->src_dtype != ME_UINT32 &&
                     n->src_dtype != ME_INT64) return false;
                 break;
+            case PJ_ARITH_NODE_ARRAY_CONVERT: {
+                if (n->var_index < 0 || n->var_index >= p->n_inputs) return false;
+                int src_eb = 0;
+                switch (n->src_dtype) {
+                    case ME_INT8:
+                    case ME_UINT8:   src_eb = 1; break;
+                    case ME_INT16:
+                    case ME_UINT16:  src_eb = 2; break;
+                    case ME_INT32:   src_eb = 4; break;
+                    case ME_UINT32:  if (is_float) return false; src_eb = 4; break; /* no vcvtudq2* in AVX2 */
+                    case ME_FLOAT32: if (dag->dtype != ME_FLOAT64) return false; src_eb = 4; break;
+                    default: return false;
+                }
+                if (!is_float && ((is_unsigned && !is_unsigned_int_dtype(n->src_dtype)) || src_eb >= elem_bytes)) {
+                    return false;
+                }
+                if (in_reg_of_var[n->var_index] < 0) {
+                    if (n_array >= AVX2_MAX_ARRAY_INPUTS) return false;
+                    in_reg_of_var[n->var_index] = AVX2_IN_GPREGS[n_array];
+                    array_elem_bytes[n_array] = src_eb;
+                    array_vars[n_array++] = n->var_index;
+                } else {
+                    for (int a = 0; a < n_array; a++) {
+                        if (array_vars[a] == n->var_index && array_elem_bytes[a] != src_eb) return false;
+                    }
+                }
+                break;
+            }
             case PJ_ARITH_NODE_LITERAL:
                 break;
             case PJ_ARITH_NODE_UNARY:
-                if (n->op != 0 || n->left < 0 || n->left >= i) return false;
-                if (is_float) need_fp_sign = true;
-                else need_int_zero = true;
+                if (n->left < 0 || n->left >= i) return false;
+                if (is_float) {
+                    if (n->op == 0) need_fp_sign = true;
+                    else if (n->op == 1) need_fp_abs = true;
+                    else if (n->op != 2) return false; /* neg, fabs, sqrt */
+                } else {
+                    if (n->op == 0) need_int_zero = true;
+                    else if (n->op == 3) need_allones = true;
+                    else return false;
+                }
                 if (!n->uniform && dag->nodes[n->left].uniform) needed_uni[n->left] = 1;
                 break;
             case PJ_ARITH_NODE_BINARY:
-                if (n->op < 0 || n->op > 3) return false;
-                if (!is_float && n->op == 3) return false;
-                if (!is_float && n->op == 2 && (sz == 0 || sz == 3)) return false; /* no pmullb/pmullq in AVX2 */
+                if (n->left < 0 || n->left >= i) return false;
+                if (is_float) {
+                    if (n->op < 0 || n->op > 3) return false;
+                    if (n->right < 0 || n->right >= i) return false;
+                } else if (n->op >= 7 && n->op <= 8) {
+                    if (sz == 0) return false; /* no 8-bit shift in AVX2 */
+                    if (sz == 3 && n->op == 8 && !is_unsigned) return false; /* no vpsraq in AVX2 */
+                    if (n->lit_bits >= (uint64_t)(8 << sz)) return false;
+                } else {
+                    if (n->op < 0 || n->op > 6 || n->op == 3) return false;
+                    if (n->op == 2 && (sz == 0 || sz == 3)) return false; /* no pmullb/pmullq in AVX2 */
+                    if (n->right < 0 || n->right >= i) return false;
+                }
+                if (!n->uniform) {
+                    if (dag->nodes[n->left].uniform) needed_uni[n->left] = 1;
+                    if (n->op < 7 && dag->nodes[n->right].uniform) needed_uni[n->right] = 1;
+                }
+                break;
+            case PJ_ARITH_NODE_COMPARE: {
                 if (n->left < 0 || n->left >= i || n->right < 0 || n->right >= i) return false;
+                me_cmp_kind ck = (me_cmp_kind)n->op;
+                if (cmp_kind_to_avx_pred(n->op) < 0) return false;
+                if (!is_float) {
+                    if (ck == ME_CMP_NE || ck == ME_CMP_LE || ck == ME_CMP_GE || (i == dag->root && sz == 0)) {
+                        need_allones = true;
+                    }
+                    if (is_unsigned && ck != ME_CMP_EQ && ck != ME_CMP_NE) {
+                        need_bias = true;
+                        need_cmp_tmp = true;
+                    }
+                }
+                if (i == dag->root) need_cmp_tmp = true;
                 if (!n->uniform) {
                     if (dag->nodes[n->left].uniform) needed_uni[n->left] = 1;
                     if (dag->nodes[n->right].uniform) needed_uni[n->right] = 1;
                 }
                 break;
-            case PJ_ARITH_NODE_COMPARE:
-                if (i != dag->root || !is_float) return false;
-                if (n->left < 0 || n->left >= i || n->right < 0 || n->right >= i) return false;
-                if (dag->nodes[n->left].uniform) needed_uni[n->left] = 1;
-                if (dag->nodes[n->right].uniform) needed_uni[n->right] = 1;
+            }
+            case PJ_ARITH_NODE_SELECT:
+                if (n->cond < 0 || n->cond >= i || n->left < 0 || n->left >= i ||
+                    n->right < 0 || n->right >= i) return false;
+                if (dag->nodes[n->cond].kind != PJ_ARITH_NODE_COMPARE) return false;
+                if (!n->uniform) {
+                    if (dag->nodes[n->cond].uniform) needed_uni[n->cond] = 1;
+                    if (dag->nodes[n->left].uniform) needed_uni[n->left] = 1;
+                    if (dag->nodes[n->right].uniform) needed_uni[n->right] = 1;
+                }
                 break;
             default:
                 return false;
@@ -937,9 +1376,14 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     }
 
     int next_r = 0;
-    int sign_reg = need_fp_sign ? next_r++ : -1;
-    int zero_reg = need_int_zero ? next_r++ : -1;
-    int cmp_tmp = is_compare ? next_r++ : -1;
+    avx2_const_regs cr = {
+        need_fp_sign ? next_r++ : -1,
+        need_fp_abs ? next_r++ : -1,
+        need_int_zero ? next_r++ : -1,
+        need_allones ? next_r++ : -1,
+        need_bias ? next_r++ : -1,
+        need_cmp_tmp ? next_r++ : -1
+    };
     uint8_t uni_reg[ME_PJ_ARITH_MAX_NODES] = {0};
     int n_uni = 0;
     for (int i = 0; i < dag->count; i++) {
@@ -953,7 +1397,8 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     int peak_live = compute_peak_live_inplace(dag);
     int avail = AVX2_MAX_YMM - next_r;
     int unroll = 0;
-    if (peak_live * 2 <= avail) unroll = 2;
+    if (peak_live * 4 <= avail) unroll = 4;
+    else if (peak_live * 2 <= avail) unroll = 2;
     else if (peak_live <= avail) unroll = 1;
     else return false;
 
@@ -995,21 +1440,20 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     for (int a = 0; a < n_array; a++) {
         g_load_r64_disp(&b, AVX2_IN_GPREGS[a], 7, array_vars[a] * 8);
     }
-    if (!emit_uniform_init(&b, dag, is_float, sz, needed_uni, uni_reg, sign_reg, zero_reg, true)) {
+    if (!emit_uniform_init(&b, dag, is_float, sz, needed_uni, uni_reg, &cr, true)) {
         return false;
     }
 
     int main_step = unroll * lanes;
-    int main_in_bytes = unroll * 32;
-    int main_out_bytes = is_compare ? main_step : main_in_bytes;
+    int main_out_bytes = is_compare ? main_step : (unroll * 32);
     g_cmp_r64_imm(&b, 2, main_step);
     int j_skip_main = g_jcc_rel32(&b, 0x0C); /* jl .after_main */
     int lbl_main = b.len;
     if (!emit_vec_body(&b, dag, is_float, sz, unroll, needed_uni, uni_reg,
-                       sign_reg, zero_reg, cmp_tmp, in_reg_of_var, is_compare)) {
+                       &cr, in_reg_of_var, is_compare)) {
         return false;
     }
-    for (int a = 0; a < n_array; a++) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], main_in_bytes);
+    for (int a = 0; a < n_array; a++) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], main_step * array_elem_bytes[a]);
     g_add_r64_imm(&b, 6, main_out_bytes);
     g_sub_r64_imm(&b, 2, main_step);
     g_cmp_r64_imm(&b, 2, main_step);
@@ -1023,10 +1467,10 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
         int j_skip_v1 = g_jcc_rel32(&b, 0x0C);
         int lbl_v1 = b.len;
         if (!emit_vec_body(&b, dag, is_float, sz, 1, needed_uni, uni_reg,
-                           sign_reg, zero_reg, cmp_tmp, in_reg_of_var, is_compare)) {
+                           &cr, in_reg_of_var, is_compare)) {
             return false;
         }
-        for (int a = 0; a < n_array; a++) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], 32);
+        for (int a = 0; a < n_array; a++) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], lanes * array_elem_bytes[a]);
         g_add_r64_imm(&b, 6, vec1_out_bytes);
         g_sub_r64_imm(&b, 2, lanes);
         g_cmp_r64_imm(&b, 2, lanes);
@@ -1040,10 +1484,10 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     int j_skip_sc = g_jcc_rel32(&b, 0x0E); /* jle .done */
     int lbl_sc = b.len;
     if (!emit_scalar_body(&b, dag, is_float, sz, needed_uni, uni_reg,
-                          sign_reg, zero_reg, in_reg_of_var, 0, false)) {
+                          &cr, in_reg_of_var, 0, false)) {
         return false;
     }
-    for (int a = 0; a < n_array; a++) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], elem_bytes);
+    for (int a = 0; a < n_array; a++) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], array_elem_bytes[a]);
     g_add_r64_imm(&b, 6, out_elem_bytes);
     g_sub_r64_imm(&b, 2, 1);
     int j_back_sc = g_jcc_rel32(&b, 0x05); /* jne lbl_sc */
@@ -1074,13 +1518,13 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     int j_mskip = g_jcc_rel32(&b, 0x04); /* je .mskip */
     g_test_rr(&b, 0, 1, 1);
     int j_uready = g_jcc_rel32(&b, 0x05); /* jne .uready */
-    if (!emit_uniform_init(&b, dag, is_float, sz, needed_uni, uni_reg, sign_reg, zero_reg, false)) {
+    if (!emit_uniform_init(&b, dag, is_float, sz, needed_uni, uni_reg, &cr, false)) {
         return false;
     }
     g_mov_r32_imm(&b, 1, 1);
     patch_rel32(&b, j_uready, b.len);
     if (!emit_scalar_body(&b, dag, is_float, sz, needed_uni, uni_reg,
-                          sign_reg, zero_reg, in_reg_of_var, 11, true)) {
+                          &cr, in_reg_of_var, 11, true)) {
         return false;
     }
     patch_rel32(&b, j_mskip, b.len);

@@ -170,8 +170,14 @@ static inline uint32_t enc_dup_vec_gp(int vd, int rn, int sz) {
 }
 
 static inline uint32_t enc_fp_scalar_unary(int op, int vd, int vn, int is_f64) {
-    (void)op;
-    return 0x1E214000U | ((uint32_t)is_f64 << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
+    uint32_t base;
+    switch (op) {
+        case 0: base = 0x1E214000U; break; /* fneg */
+        case 1: base = 0x1E20C000U; break; /* fabs */
+        case 2: base = 0x1E21C000U; break; /* fsqrt */
+        default: return 0;
+    }
+    return base | ((uint32_t)is_f64 << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
 static inline uint32_t enc_fp_scalar_bin(int op, int vd, int vn, int vm, int is_f64) {
     uint32_t base;
@@ -184,9 +190,19 @@ static inline uint32_t enc_fp_scalar_bin(int op, int vd, int vn, int vm, int is_
     }
     return base | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
+static inline uint32_t enc_fcsel_scalar(int vd, int vn, int vm, int cond, int is_f64) {
+    return 0x1E200C00U | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) |
+           ((uint32_t)cond << 12) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
 static inline uint32_t enc_fp_vec_unary(int op, int vd, int vn, int is_f64) {
-    (void)op;
-    return 0x6EA0F800U | ((uint32_t)is_f64 << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
+    uint32_t base;
+    switch (op) {
+        case 0: base = 0x6EA0F800U; break; /* fneg */
+        case 1: base = 0x4EA0F800U; break; /* fabs */
+        case 2: base = 0x6EA1F800U; break; /* fsqrt */
+        default: return 0;
+    }
+    return base | ((uint32_t)is_f64 << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
 static inline uint32_t enc_fp_vec_bin(int op, int vd, int vn, int vm, int is_f64) {
     uint32_t base;
@@ -199,8 +215,25 @@ static inline uint32_t enc_fp_vec_bin(int op, int vd, int vn, int vm, int is_f64
     }
     return base | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
-static inline uint32_t enc_int_vec_unary(int vd, int vn, int sz) {
-    return 0x6E20B800U | ((uint32_t)sz << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
+static inline uint32_t enc_and_vec(int vd, int vn, int vm) {
+    return 0x4E201C00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_orr_vec(int vd, int vn, int vm) {
+    return 0x4EA01C00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_eor_vec(int vd, int vn, int vm) {
+    return 0x6E201C00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_bsl_vec(int vd, int vn, int vm) {
+    /* vd = mask; returns (mask & vn) | (~mask & vm) in vd */
+    return 0x6E601C00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_mov_vec(int vd, int vn) {
+    return enc_orr_vec(vd, vn, vn);
+}
+static inline uint32_t enc_int_vec_unary(int op, int vd, int vn, int sz) {
+    if (op == 3) return 0x6E205800U | ((uint32_t)vn << 5) | (uint32_t)vd; /* not */
+    return 0x6E20B800U | ((uint32_t)sz << 22) | ((uint32_t)vn << 5) | (uint32_t)vd; /* neg */
 }
 static inline uint32_t enc_int_vec_bin(int op, int vd, int vn, int vm, int sz) {
     uint32_t base;
@@ -208,9 +241,34 @@ static inline uint32_t enc_int_vec_bin(int op, int vd, int vn, int vm, int sz) {
         case 0: base = 0x4E208400U; break; /* add */
         case 1: base = 0x6E208400U; break; /* sub */
         case 2: base = 0x4E209C00U; break; /* mul (sz=0,1,2) */
+        case 4: return enc_and_vec(vd, vn, vm);
+        case 5: return enc_orr_vec(vd, vn, vm);
+        case 6: return enc_eor_vec(vd, vn, vm);
         default: return 0;
     }
     return base | ((uint32_t)sz << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_int_vec_shift(int op, int vd, int vn, int sz, int shift, bool is_unsigned) {
+    if (shift == 0) return enc_mov_vec(vd, vn);
+    if (op == 7) {
+        uint32_t immhb = (8U << sz) + (uint32_t)shift;
+        return 0x4F005400U | (immhb << 16) | ((uint32_t)vn << 5) | (uint32_t)vd; /* shl */
+    }
+    uint32_t immhb = (16U << sz) - (uint32_t)shift;
+    uint32_t base = is_unsigned ? 0x6F000400U : 0x4F000400U; /* ushr / sshr */
+    return base | (immhb << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_int_vec_cmp(int cmp_kind, int vd, int vn, int vm, int sz, bool is_unsigned) {
+    uint32_t gt = is_unsigned ? 0x6E203400U : 0x4E203400U; /* cmhi / cmgt */
+    uint32_t ge = is_unsigned ? 0x6E203C00U : 0x4E203C00U; /* cmhs / cmge */
+    switch ((me_cmp_kind)cmp_kind) {
+        case ME_CMP_EQ: return 0x6E208C00U | ((uint32_t)sz << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+        case ME_CMP_GT: return gt | ((uint32_t)sz << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+        case ME_CMP_GE: return ge | ((uint32_t)sz << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+        case ME_CMP_LT: return gt | ((uint32_t)sz << 22) | ((uint32_t)vn << 16) | ((uint32_t)vm << 5) | (uint32_t)vd;
+        case ME_CMP_LE: return ge | ((uint32_t)sz << 22) | ((uint32_t)vn << 16) | ((uint32_t)vm << 5) | (uint32_t)vd;
+        default: return 0;
+    }
 }
 static inline uint32_t enc_fcmp_scalar(int vn, int vm, int is_f64) {
     return 0x1E202000U | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5);
@@ -224,12 +282,95 @@ static inline uint32_t enc_fcmeq_vec(int vd, int vn, int vm, int is_f64) {
 static inline uint32_t enc_not_vec(int vd, int vn) {
     return 0x6E205800U | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
-static inline uint32_t enc_ushr_sign_to_bit0(int vd, int vn, int is_f64) {
-    uint32_t imm = is_f64 ? 0x41U : 0x21U; /* 128-63 / 64-31 */
-    return 0x6F000400U | (imm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+static inline uint32_t enc_ushr_to_bit0_sz(int vd, int vn, int sz) {
+    int bits = 8 << sz;
+    uint32_t immhb = (uint32_t)(2 * bits - (bits - 1));
+    return 0x6F000400U | (immhb << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
 static inline uint32_t enc_xtn(int vd, int vn, int sz_dst) {
     return 0x0E212800U | ((uint32_t)sz_dst << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_sxtl(int vd, int vn, int src_sz) {
+    return 0x0F00A400U | ((8U << src_sz) << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_uxtl(int vd, int vn, int src_sz) {
+    return 0x2F00A400U | ((8U << src_sz) << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_scvtf_vec(int vd, int vn, int is_f64) {
+    return 0x4E21D800U | ((uint32_t)is_f64 << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_ucvtf_vec(int vd, int vn, int is_f64) {
+    return 0x6E21D800U | ((uint32_t)is_f64 << 22) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_fcvtl_2s_2d(int vd, int vn) {
+    return 0x0E617800U | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_fcvt_s_d(int vd, int vn) {
+    return 0x1E22C000U | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static void emit_vec_cmp_op(a64_buf *b, const pj_arith_node *n, int vd, int vl, int vr,
+                            bool is_float, int sz, bool is_unsigned) {
+    if (is_float) {
+        emit(b, enc_fcmeq_vec(vd, vl, vr, sz == 3 ? 1 : 0));
+        if ((me_cmp_kind)n->op == ME_CMP_NE) emit(b, enc_not_vec(vd, vd));
+    } else {
+        if ((me_cmp_kind)n->op == ME_CMP_NE) {
+            emit(b, enc_int_vec_cmp(ME_CMP_EQ, vd, vl, vr, sz, is_unsigned));
+            emit(b, enc_not_vec(vd, vd));
+        } else {
+            emit(b, enc_int_vec_cmp(n->op, vd, vl, vr, sz, is_unsigned));
+        }
+    }
+}
+static bool emit_uniform_int_to_fp(a64_buf *b, int vdst, int gp_ptr, me_dtype src, int is_f64);
+
+static bool emit_array_convert_vec(a64_buf *b, int vd, int gpreg, int unroll_idx,
+                                   me_dtype src, me_dtype dst, bool scalar_lane) {
+    int dst_sz = (dst == ME_FLOAT64 || dst == ME_INT64 || dst == ME_UINT64) ? 3 : 2;
+    bool dst_float = (dst == ME_FLOAT32 || dst == ME_FLOAT64);
+    int lanes = scalar_lane ? 1 : (16 / (1 << dst_sz));
+    int src_bytes = 0, src_sz = 0;
+    bool src_signed = false;
+    switch (src) {
+        case ME_INT8:    src_bytes = 1; src_sz = 0; src_signed = true; break;
+        case ME_UINT8:   src_bytes = 1; src_sz = 0; break;
+        case ME_INT16:   src_bytes = 2; src_sz = 1; src_signed = true; break;
+        case ME_UINT16:  src_bytes = 2; src_sz = 1; break;
+        case ME_INT32:   src_bytes = 4; src_sz = 2; src_signed = true; break;
+        case ME_UINT32:  src_bytes = 4; src_sz = 2; break;
+        case ME_FLOAT32: src_bytes = 4; src_sz = 2; break;
+        default: return false;
+    }
+    int load_bytes = lanes * src_bytes;
+    if (scalar_lane) {
+        if (src == ME_FLOAT32 && dst == ME_FLOAT64) {
+            emit(b, enc_ldr_v_elem(vd, gpreg, 2));
+            emit(b, enc_fcvt_s_d(vd, vd));
+            return true;
+        }
+        if (dst_float) {
+            return emit_uniform_int_to_fp(b, vd, gpreg, src, dst_sz == 3 ? 1 : 0);
+        }
+        emit(b, enc_ldr_v_elem(vd, gpreg, src_sz));
+    } else {
+        if (load_bytes == 16) emit(b, enc_ldr_q(vd, gpreg, unroll_idx));
+        else if (load_bytes == 8) emit(b, 0xFD400000U | ((uint32_t)unroll_idx << 10) | ((uint32_t)gpreg << 5) | (uint32_t)vd);
+        else if (load_bytes == 4) emit(b, 0xBD400000U | ((uint32_t)unroll_idx << 10) | ((uint32_t)gpreg << 5) | (uint32_t)vd);
+        else if (load_bytes == 2) emit(b, 0x7D400000U | ((uint32_t)unroll_idx << 10) | ((uint32_t)gpreg << 5) | (uint32_t)vd);
+        else return false;
+    }
+    if (src == ME_FLOAT32 && dst == ME_FLOAT64) {
+        emit(b, enc_fcvtl_2s_2d(vd, vd));
+        return true;
+    }
+    for (int s = src_sz; s < dst_sz; s++) {
+        emit(b, src_signed ? enc_sxtl(vd, vd, s) : enc_uxtl(vd, vd, s));
+    }
+    if (dst_float) {
+        emit(b, src_signed ? enc_scvtf_vec(vd, vd, dst_sz == 3 ? 1 : 0) :
+                             enc_ucvtf_vec(vd, vd, dst_sz == 3 ? 1 : 0));
+    }
+    return true;
 }
 
 static void emit_load_gp_imm64(a64_buf *b, int rd, uint64_t val, bool wide) {
@@ -288,10 +429,81 @@ static void vreg_free(uint32_t *free_mask, int slot) {
     }
 }
 
+static bool is_unsigned_int_dtype(me_dtype d) {
+    return d == ME_UINT8 || d == ME_UINT16 || d == ME_UINT32 || d == ME_UINT64;
+}
+
+static void neon_node_uses(const pj_arith_dag *dag, const pj_arith_node *n, int *rem_uses) {
+    (void)dag;
+    if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) {
+        rem_uses[n->left]++;
+    } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        if (n->left >= 0) rem_uses[n->left]++;
+        if (n->op < 7 && n->right >= 0) rem_uses[n->right]++;
+    } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+        if (n->left >= 0) rem_uses[n->left]++;
+        if (n->right >= 0) rem_uses[n->right]++;
+    } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+        if (n->cond >= 0) rem_uses[n->cond]++;
+        if (n->left >= 0) rem_uses[n->left]++;
+        if (n->right >= 0) rem_uses[n->right]++;
+    }
+}
+
+static int neon_peak_live_inplace(const pj_arith_dag *dag) {
+    int rem_uses[ME_PJ_ARITH_MAX_NODES] = {0};
+    rem_uses[dag->root] = 1;
+    for (int i = 0; i < dag->count; i++) {
+        const pj_arith_node *n = &dag->nodes[i];
+        if (!n->uniform) neon_node_uses(dag, n, rem_uses);
+    }
+    int cur_live = 0, peak_live = 0;
+    for (int i = 0; i < dag->count; i++) {
+        const pj_arith_node *n = &dag->nodes[i];
+        if (n->uniform) continue;
+        bool reused = false;
+        if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
+            reused = true;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1 && n->left != n->right) {
+            reused = true;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->right].uniform && rem_uses[n->right] == 1 && n->left != n->right) {
+            reused = true;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op >= 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
+            reused = true;
+        } else if (n->kind == PJ_ARITH_NODE_SELECT &&
+                   !dag->nodes[n->cond].uniform && rem_uses[n->cond] == 1 &&
+                   n->cond != n->left && n->cond != n->right) {
+            reused = true;
+        }
+        if (!reused) {
+            cur_live++;
+            if (cur_live > peak_live) peak_live = cur_live;
+        }
+        if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform) {
+            if (--rem_uses[n->left] == 0 && !reused) cur_live--;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+            if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0 && !reused) cur_live--;
+            if (n->op < 7 && !dag->nodes[n->right].uniform && --rem_uses[n->right] == 0 && !reused) cur_live--;
+        } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+            if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0) cur_live--;
+            if (!dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) cur_live--;
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            if (!dag->nodes[n->cond].uniform && --rem_uses[n->cond] == 0 && !reused) cur_live--;
+            if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0) cur_live--;
+            if (!dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) cur_live--;
+        }
+    }
+    return peak_live;
+}
+
 static bool emit_uniform_init(a64_buf *b, const pj_arith_dag *dag, bool is_float, int sz,
                               const int *needed_uni_vec, const uint8_t *uni_vreg,
                               bool do_dup) {
     int is_f64 = (sz == 3) ? 1 : 0;
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
     uint32_t free_mask = (1U << NEON_MAX_VREGS) - 1U;
     for (int i = 0; i < dag->count; i++) {
         if (needed_uni_vec[i]) {
@@ -312,12 +524,7 @@ static bool emit_uniform_init(a64_buf *b, const pj_arith_dag *dag, bool is_float
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (!n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) {
-            rem_uni_uses[n->left]++;
-        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uni_uses[n->left]++;
-            if (n->right >= 0) rem_uni_uses[n->right]++;
-        }
+        neon_node_uses(dag, n, rem_uni_uses);
     }
 
     int vreg_of[ME_PJ_ARITH_MAX_NODES];
@@ -356,10 +563,16 @@ static bool emit_uniform_init(a64_buf *b, const pj_arith_dag *dag, bool is_float
             if (!emit_uniform_int_to_fp(b, dst_vreg, 5, n->src_dtype, is_f64)) return false;
         } else if (n->kind == PJ_ARITH_NODE_UNARY) {
             if (is_float) emit(b, enc_fp_scalar_unary(n->op, dst_vreg, vreg_of[n->left], is_f64));
-            else emit(b, enc_int_vec_unary(dst_vreg, vreg_of[n->left], sz));
+            else emit(b, enc_int_vec_unary(n->op, dst_vreg, vreg_of[n->left], sz));
         } else if (n->kind == PJ_ARITH_NODE_BINARY) {
             if (is_float) emit(b, enc_fp_scalar_bin(n->op, dst_vreg, vreg_of[n->left], vreg_of[n->right], is_f64));
+            else if (n->op >= 7) emit(b, enc_int_vec_shift(n->op, dst_vreg, vreg_of[n->left], sz, (int)n->lit_bits, is_unsigned));
             else emit(b, enc_int_vec_bin(n->op, dst_vreg, vreg_of[n->left], vreg_of[n->right], sz));
+        } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+            emit_vec_cmp_op(b, n, dst_vreg, vreg_of[n->left], vreg_of[n->right], is_float, sz, is_unsigned);
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            emit(b, enc_mov_vec(dst_vreg, vreg_of[n->cond]));
+            emit(b, enc_bsl_vec(dst_vreg, vreg_of[n->left], vreg_of[n->right]));
         } else {
             return false;
         }
@@ -369,14 +582,23 @@ static bool emit_uniform_init(a64_buf *b, const pj_arith_dag *dag, bool is_float
                 vreg_free(&free_mask, temp_slot[n->left]);
                 temp_slot[n->left] = -1;
             }
-        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
             if (n->left >= 0 && --rem_uni_uses[n->left] == 0 && temp_slot[n->left] >= 0) {
                 vreg_free(&free_mask, temp_slot[n->left]);
                 temp_slot[n->left] = -1;
             }
-            if (n->right >= 0 && --rem_uni_uses[n->right] == 0 && temp_slot[n->right] >= 0) {
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) &&
+                n->right >= 0 && --rem_uni_uses[n->right] == 0 && temp_slot[n->right] >= 0) {
                 vreg_free(&free_mask, temp_slot[n->right]);
                 temp_slot[n->right] = -1;
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            int kids[3] = {n->cond, n->left, n->right};
+            for (int k = 0; k < 3; k++) {
+                if (kids[k] >= 0 && --rem_uni_uses[kids[k]] == 0 && temp_slot[kids[k]] >= 0) {
+                    vreg_free(&free_mask, temp_slot[kids[k]]);
+                    temp_slot[kids[k]] = -1;
+                }
             }
         }
     }
@@ -407,6 +629,7 @@ static bool emit_scalar_body(a64_buf *b, const pj_arith_dag *dag, bool is_float,
                              const int *needed_uni_vec, const uint8_t *uni_vreg,
                              const int *in_reg_of_var, int idx_reg, bool indexed_mode) {
     int is_f64 = (sz == 3) ? 1 : 0;
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
     uint32_t free_mask = (1U << NEON_MAX_VREGS) - 1U;
     for (int i = 0; i < dag->count; i++) {
         if (needed_uni_vec[i]) {
@@ -429,11 +652,7 @@ static bool emit_scalar_body(a64_buf *b, const pj_arith_dag *dag, bool is_float,
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uses[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uses[n->left]++;
-            if (n->right >= 0) rem_uses[n->right]++;
-        }
+        neon_node_uses(dag, n, rem_uses);
     }
 
     int vreg_of[ME_PJ_ARITH_MAX_NODES];
@@ -443,13 +662,24 @@ static bool emit_scalar_body(a64_buf *b, const pj_arith_dag *dag, bool is_float,
             vreg_of[i] = needed_uni_vec[i] ? uni_vreg[i] : 0;
             continue;
         }
-        if (n->kind == PJ_ARITH_NODE_COMPARE) {
-            int cond = cmp_kind_to_a64_cond(n->op);
-            if (cond < 0) return false;
-            emit(b, enc_fcmp_scalar(vreg_of[n->left], vreg_of[n->right], is_f64));
-            emit(b, enc_cset_w(5, cond));
-            if (indexed_mode) emit(b, enc_strb_reg(5, 1, idx_reg));
-            else emit(b, enc_strb_imm(5, 6, 0));
+        if (n->kind == PJ_ARITH_NODE_COMPARE && i == dag->root) {
+            if (is_float) {
+                int cond = cmp_kind_to_a64_cond(n->op);
+                if (cond < 0) return false;
+                emit(b, enc_fcmp_scalar(vreg_of[n->left], vreg_of[n->right], is_f64));
+                emit(b, enc_cset_w(5, cond));
+                if (indexed_mode) emit(b, enc_strb_reg(5, 1, idx_reg));
+                else emit(b, enc_strb_imm(5, 6, 0));
+                return true;
+            }
+            int slot = vreg_alloc(&free_mask);
+            if (slot < 0) return false;
+            int vd = NEON_VREG_POOL[slot];
+            emit_vec_cmp_op(b, n, vd, vreg_of[n->left], vreg_of[n->right], false, sz, is_unsigned);
+            emit(b, enc_ushr_to_bit0_sz(vd, vd, sz));
+            if (indexed_mode) emit(b, enc_str_v_idx(vd, 1, idx_reg, 0));
+            else emit(b, enc_str_v_elem(vd, 6, 0, 0));
+            vreg_free(&free_mask, slot);
             return true;
         }
 
@@ -463,24 +693,71 @@ static bool emit_scalar_body(a64_buf *b, const pj_arith_dag *dag, bool is_float,
             int gpreg = in_reg_of_var[n->var_index];
             if (indexed_mode) emit(b, enc_ldr_v_idx(vd, gpreg, idx_reg, sz));
             else emit(b, enc_ldr_v_elem(vd, gpreg, sz));
+        } else if (n->kind == PJ_ARITH_NODE_ARRAY_CONVERT) {
+            int gpreg = in_reg_of_var[n->var_index];
+            if (indexed_mode) {
+                int ssz = (n->src_dtype == ME_INT8 || n->src_dtype == ME_UINT8) ? 0 :
+                          (n->src_dtype == ME_INT16 || n->src_dtype == ME_UINT16) ? 1 : 2;
+                /* x5 = gpreg + (idx_reg << ssz) */
+                emit(b, 0x8B000000U | ((uint32_t)idx_reg << 16) | ((uint32_t)ssz << 10) | ((uint32_t)gpreg << 5) | 5U);
+                if (!emit_array_convert_vec(b, vd, 5, 0, n->src_dtype, dag->dtype, true)) return false;
+            } else {
+                if (!emit_array_convert_vec(b, vd, gpreg, 0, n->src_dtype, dag->dtype, true)) return false;
+            }
         } else if (n->kind == PJ_ARITH_NODE_UNARY) {
             if (is_float) emit(b, enc_fp_scalar_unary(n->op, vd, vreg_of[n->left], is_f64));
-            else emit(b, enc_int_vec_unary(vd, vreg_of[n->left], sz));
+            else emit(b, enc_int_vec_unary(n->op, vd, vreg_of[n->left], sz));
         } else if (n->kind == PJ_ARITH_NODE_BINARY) {
             if (is_float) emit(b, enc_fp_scalar_bin(n->op, vd, vreg_of[n->left], vreg_of[n->right], is_f64));
+            else if (n->op >= 7) emit(b, enc_int_vec_shift(n->op, vd, vreg_of[n->left], sz, (int)n->lit_bits, is_unsigned));
             else emit(b, enc_int_vec_bin(n->op, vd, vreg_of[n->left], vreg_of[n->right], sz));
+        } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
+            if (!is_float) {
+                emit_vec_cmp_op(b, n, vd, vreg_of[n->left], vreg_of[n->right], false, sz, is_unsigned);
+            } else {
+                /* Only used when consumed by SELECT; handled directly inside SELECT if ordered. */
+                me_cmp_kind ck = (me_cmp_kind)n->op;
+                if (ck == ME_CMP_EQ || ck == ME_CMP_NE) {
+                    emit_vec_cmp_op(b, n, vd, vreg_of[n->left], vreg_of[n->right], true, sz, false);
+                } else {
+                    /* Defer to fcmp+fcsel in SELECT; emit placeholder free */
+                    vreg_free(&free_mask, slot);
+                    slot_of[i] = -1;
+                }
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            const pj_arith_node *cn = &dag->nodes[n->cond];
+            if (is_float && ((me_cmp_kind)cn->op != ME_CMP_EQ && (me_cmp_kind)cn->op != ME_CMP_NE)) {
+                int cond = cmp_kind_to_a64_cond(cn->op);
+                if (cond < 0) return false;
+                emit(b, enc_fcmp_scalar(vreg_of[cn->left], vreg_of[cn->right], is_f64));
+                emit(b, enc_fcsel_scalar(vd, vreg_of[n->left], vreg_of[n->right], cond, is_f64));
+            } else {
+                emit(b, enc_mov_vec(vd, vreg_of[n->cond]));
+                emit(b, enc_bsl_vec(vd, vreg_of[n->left], vreg_of[n->right]));
+            }
         } else {
             return false;
         }
 
         if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0 && !dag->nodes[n->left].uniform) {
             if (--rem_uses[n->left] == 0) vreg_free(&free_mask, slot_of[n->left]);
-        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
             if (n->left >= 0 && !dag->nodes[n->left].uniform) {
                 if (--rem_uses[n->left] == 0) vreg_free(&free_mask, slot_of[n->left]);
             }
-            if (n->right >= 0 && !dag->nodes[n->right].uniform) {
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) &&
+                n->right >= 0 && !dag->nodes[n->right].uniform) {
                 if (--rem_uses[n->right] == 0) vreg_free(&free_mask, slot_of[n->right]);
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            int kids[3] = {n->cond, n->left, n->right};
+            for (int k = 0; k < 3; k++) {
+                if (kids[k] >= 0 && !dag->nodes[kids[k]].uniform) {
+                    if (--rem_uses[kids[k]] == 0 && slot_of[kids[k]] >= 0) {
+                        vreg_free(&free_mask, slot_of[kids[k]]);
+                    }
+                }
             }
         }
     }
@@ -495,6 +772,7 @@ static bool emit_vec_body(a64_buf *b, const pj_arith_dag *dag, bool is_float, in
                           const int *needed_uni_vec, const uint8_t *uni_vreg,
                           const int *in_reg_of_var) {
     int is_f64 = (sz == 3) ? 1 : 0;
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
     uint32_t free_mask = (1U << NEON_MAX_VREGS) - 1U;
     for (int i = 0; i < dag->count; i++) {
         if (needed_uni_vec[i]) {
@@ -521,22 +799,44 @@ static bool emit_vec_body(a64_buf *b, const pj_arith_dag *dag, bool is_float, in
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uses[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uses[n->left]++;
-            if (n->right >= 0) rem_uses[n->right]++;
-        }
+        neon_node_uses(dag, n, rem_uses);
     }
 
     for (int i = 0; i < dag->count; i++) {
         const pj_arith_node *n = &dag->nodes[i];
         if (n->uniform) continue;
 
-        for (int u = 0; u < unroll; u++) {
-            int s = vreg_alloc(&free_mask);
-            if (s < 0) return false;
-            slots[i][u] = s;
-            vregs[i][u] = NEON_VREG_POOL[s];
+        int reuse_src = -1;
+        if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
+            reuse_src = n->left;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1 && n->left != n->right) {
+            reuse_src = n->left;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op < 7 &&
+                   !dag->nodes[n->right].uniform && rem_uses[n->right] == 1 && n->left != n->right) {
+            reuse_src = n->right;
+        } else if (n->kind == PJ_ARITH_NODE_BINARY && n->op >= 7 &&
+                   !dag->nodes[n->left].uniform && rem_uses[n->left] == 1) {
+            reuse_src = n->left;
+        } else if (n->kind == PJ_ARITH_NODE_SELECT &&
+                   !dag->nodes[n->cond].uniform && rem_uses[n->cond] == 1 &&
+                   n->cond != n->left && n->cond != n->right) {
+            reuse_src = n->cond;
+        }
+
+        if (reuse_src >= 0) {
+            for (int u = 0; u < unroll; u++) {
+                slots[i][u] = slots[reuse_src][u];
+                vregs[i][u] = vregs[reuse_src][u];
+                slots[reuse_src][u] = -1;
+            }
+        } else {
+            for (int u = 0; u < unroll; u++) {
+                int s = vreg_alloc(&free_mask);
+                if (s < 0) return false;
+                slots[i][u] = s;
+                vregs[i][u] = NEON_VREG_POOL[s];
+            }
         }
 
         if (n->kind == PJ_ARITH_NODE_VAR) {
@@ -544,52 +844,82 @@ static bool emit_vec_body(a64_buf *b, const pj_arith_dag *dag, bool is_float, in
             for (int u = 0; u < unroll; u++) {
                 emit(b, enc_ldr_q(vregs[i][u], gpreg, u));
             }
+        } else if (n->kind == PJ_ARITH_NODE_ARRAY_CONVERT) {
+            int gpreg = in_reg_of_var[n->var_index];
+            for (int u = 0; u < unroll; u++) {
+                if (!emit_array_convert_vec(b, vregs[i][u], gpreg, u, n->src_dtype, dag->dtype, false)) {
+                    return false;
+                }
+            }
         } else if (n->kind == PJ_ARITH_NODE_UNARY) {
             for (int u = 0; u < unroll; u++) {
                 if (is_float) emit(b, enc_fp_vec_unary(n->op, vregs[i][u], vregs[n->left][u], is_f64));
-                else emit(b, enc_int_vec_unary(vregs[i][u], vregs[n->left][u], sz));
+                else emit(b, enc_int_vec_unary(n->op, vregs[i][u], vregs[n->left][u], sz));
             }
         } else if (n->kind == PJ_ARITH_NODE_BINARY) {
             for (int u = 0; u < unroll; u++) {
                 if (is_float) emit(b, enc_fp_vec_bin(n->op, vregs[i][u], vregs[n->left][u], vregs[n->right][u], is_f64));
+                else if (n->op >= 7) emit(b, enc_int_vec_shift(n->op, vregs[i][u], vregs[n->left][u], sz, (int)n->lit_bits, is_unsigned));
                 else emit(b, enc_int_vec_bin(n->op, vregs[i][u], vregs[n->left][u], vregs[n->right][u], sz));
             }
         } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
-            /* Only EQ/NE use vector fcmeq (quiet on qNaN, raises on sNaN). */
             for (int u = 0; u < unroll; u++) {
                 int vd = vregs[i][u];
-                emit(b, enc_fcmeq_vec(vd, vregs[n->left][u], vregs[n->right][u], is_f64));
-                if ((me_cmp_kind)n->op == ME_CMP_NE) emit(b, enc_not_vec(vd, vd));
-                emit(b, enc_ushr_sign_to_bit0(vd, vd, is_f64));
-                if (is_f64) {
-                    emit(b, enc_xtn(vd, vd, 2)); /* 2d -> 2s */
-                    emit(b, enc_xtn(vd, vd, 1)); /* 4s -> 4h */
-                    emit(b, enc_xtn(vd, vd, 0)); /* 8h -> 8b */
-                    emit(b, enc_str_v_elem(vd, 6, u, 1)); /* 2 bytes */
-                } else {
-                    emit(b, enc_xtn(vd, vd, 1)); /* 4s -> 4h */
-                    emit(b, enc_xtn(vd, vd, 0)); /* 8h -> 8b */
-                    emit(b, enc_str_v_elem(vd, 6, u, 2)); /* 4 bytes */
+                emit_vec_cmp_op(b, n, vd, vregs[n->left][u], vregs[n->right][u], is_float, sz, is_unsigned);
+                if (i == dag->root) {
+                    emit(b, enc_ushr_to_bit0_sz(vd, vd, sz));
+                    if (sz == 3) {
+                        emit(b, enc_xtn(vd, vd, 2));
+                        emit(b, enc_xtn(vd, vd, 1));
+                        emit(b, enc_xtn(vd, vd, 0));
+                        emit(b, enc_str_v_elem(vd, 6, u, 1));
+                    } else if (sz == 2) {
+                        emit(b, enc_xtn(vd, vd, 1));
+                        emit(b, enc_xtn(vd, vd, 0));
+                        emit(b, enc_str_v_elem(vd, 6, u, 2));
+                    } else if (sz == 1) {
+                        emit(b, enc_xtn(vd, vd, 0));
+                        emit(b, enc_str_v_elem(vd, 6, u, 3));
+                    } else {
+                        emit(b, enc_str_q(vd, 6, u));
+                    }
                 }
             }
-            return true;
+            if (i == dag->root) return true;
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            for (int u = 0; u < unroll; u++) {
+                if (vregs[i][u] != vregs[n->cond][u]) {
+                    emit(b, enc_mov_vec(vregs[i][u], vregs[n->cond][u]));
+                }
+                emit(b, enc_bsl_vec(vregs[i][u], vregs[n->left][u], vregs[n->right][u]));
+            }
         } else {
             return false;
         }
 
         if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0 && !dag->nodes[n->left].uniform) {
-            if (--rem_uses[n->left] == 0) {
+            if (--rem_uses[n->left] == 0 && slots[n->left][0] >= 0) {
                 for (int u = 0; u < unroll; u++) vreg_free(&free_mask, slots[n->left][u]);
             }
-        } else if (n->kind == PJ_ARITH_NODE_BINARY) {
+        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
             if (n->left >= 0 && !dag->nodes[n->left].uniform) {
-                if (--rem_uses[n->left] == 0) {
+                if (--rem_uses[n->left] == 0 && slots[n->left][0] >= 0) {
                     for (int u = 0; u < unroll; u++) vreg_free(&free_mask, slots[n->left][u]);
                 }
             }
-            if (n->right >= 0 && !dag->nodes[n->right].uniform) {
-                if (--rem_uses[n->right] == 0) {
+            if ((n->kind == PJ_ARITH_NODE_COMPARE || n->op < 7) &&
+                n->right >= 0 && !dag->nodes[n->right].uniform) {
+                if (--rem_uses[n->right] == 0 && slots[n->right][0] >= 0) {
                     for (int u = 0; u < unroll; u++) vreg_free(&free_mask, slots[n->right][u]);
+                }
+            }
+        } else if (n->kind == PJ_ARITH_NODE_SELECT) {
+            int kids[3] = {n->cond, n->left, n->right};
+            for (int k = 0; k < 3; k++) {
+                if (kids[k] >= 0 && !dag->nodes[kids[k]].uniform) {
+                    if (--rem_uses[kids[k]] == 0 && slots[kids[k]][0] >= 0) {
+                        for (int u = 0; u < unroll; u++) vreg_free(&free_mask, slots[kids[k]][u]);
+                    }
                 }
             }
         }
@@ -661,7 +991,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     if (!dtype_neon_info(dag->dtype, &is_float, &sz)) return false;
     if (dag->count <= 0 || dag->root < 0 || dag->root >= dag->count) return false;
     bool is_compare = (dag->nodes[dag->root].kind == PJ_ARITH_NODE_COMPARE);
-    if (is_compare && !is_float) return false;
+    bool is_unsigned = is_unsigned_int_dtype(dag->dtype);
     /* Uniform-only fill expressions already hit optimized host fill kernels. */
     if (!is_compare && dag->nodes[dag->root].uniform) return false;
 
@@ -671,18 +1001,10 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     /* Ordered FP comparisons (LT/LE/GT/GE) use scalar fcmp (quiet on qNaN,
      * raises on sNaN); NEON fcmgt/fcmge would spuriously signal on qNaN. */
     bool scalar_only = false;
-    if (is_compare) {
-        me_cmp_kind ck = (me_cmp_kind)dag->nodes[dag->root].op;
-        if (ck == ME_CMP_LT || ck == ME_CMP_LE || ck == ME_CMP_GT || ck == ME_CMP_GE) {
-            scalar_only = true;
-        } else if (ck != ME_CMP_EQ && ck != ME_CMP_NE) {
-            return false;
-        }
-        /* Keep root compare non-uniform for simplicity. */
-        if (dag->nodes[dag->root].uniform) return false;
-    }
+    if (is_compare && dag->nodes[dag->root].uniform) return false;
 
     int array_vars[NEON_MAX_ARRAY_INPUTS];
+    int array_elem_bytes[NEON_MAX_ARRAY_INPUTS];
     int in_reg_of_var[ME_MAX_VARS];
     for (int i = 0; i < ME_MAX_VARS; i++) in_reg_of_var[i] = -1;
     int n_array = 0;
@@ -697,6 +1019,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
                 if (in_reg_of_var[n->var_index] < 0) {
                     if (n_array >= NEON_MAX_ARRAY_INPUTS) return false;
                     in_reg_of_var[n->var_index] = NEON_IN_GPREGS[n_array];
+                    array_elem_bytes[n_array] = elem_bytes;
                     array_vars[n_array++] = n->var_index;
                 }
                 break;
@@ -710,30 +1033,97 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
                     n->src_dtype != ME_INT32 && n->src_dtype != ME_UINT32 &&
                     n->src_dtype != ME_INT64 && n->src_dtype != ME_UINT64) return false;
                 break;
+            case PJ_ARITH_NODE_ARRAY_CONVERT: {
+                if (n->var_index < 0 || n->var_index >= p->n_inputs) return false;
+                if (sz < 2) return false; /* target must be 32-bit or 64-bit */
+                int src_eb = 0;
+                switch (n->src_dtype) {
+                    case ME_INT8:
+                    case ME_UINT8:   src_eb = 1; break;
+                    case ME_INT16:
+                    case ME_UINT16:  src_eb = 2; break;
+                    case ME_INT32:
+                    case ME_UINT32:  src_eb = 4; break;
+                    case ME_FLOAT32: if (dag->dtype != ME_FLOAT64) return false; src_eb = 4; break;
+                    default: return false;
+                }
+                if (!is_float && ((is_unsigned && !is_unsigned_int_dtype(n->src_dtype)) || src_eb >= elem_bytes)) {
+                    return false;
+                }
+                if (in_reg_of_var[n->var_index] < 0) {
+                    if (n_array >= NEON_MAX_ARRAY_INPUTS) return false;
+                    in_reg_of_var[n->var_index] = NEON_IN_GPREGS[n_array];
+                    array_elem_bytes[n_array] = src_eb;
+                    array_vars[n_array++] = n->var_index;
+                } else {
+                    for (int a = 0; a < n_array; a++) {
+                        if (array_vars[a] == n->var_index && array_elem_bytes[a] != src_eb) return false;
+                    }
+                }
+                break;
+            }
             case PJ_ARITH_NODE_LITERAL:
                 break;
             case PJ_ARITH_NODE_UNARY:
-                if (n->op != 0 || n->left < 0 || n->left >= i) return false;
+                if (n->left < 0 || n->left >= i) return false;
+                if (is_float) {
+                    if (n->op < 0 || n->op > 2) return false; /* neg, fabs, sqrt */
+                } else {
+                    if (n->op != 0 && n->op != 3) return false; /* neg, bitnot */
+                }
                 if (!n->uniform && dag->nodes[n->left].uniform) needed_uni_vec[n->left] = 1;
                 break;
             case PJ_ARITH_NODE_BINARY:
-                if (n->op < 0 || n->op > 3) return false;
-                if (!is_float && n->op == 3) return false;
-                if (!is_float && sz == 3 && n->op == 2) return false; /* no mul.2d on NEON */
+                if (n->left < 0 || n->left >= i) return false;
+                if (is_float) {
+                    if (n->op < 0 || n->op > 3) return false;
+                    if (n->right < 0 || n->right >= i) return false;
+                } else if (n->op >= 7 && n->op <= 8) {
+                    if (n->lit_bits >= (uint64_t)(8 << sz)) return false;
+                } else {
+                    if (n->op < 0 || n->op > 6 || n->op == 3) return false;
+                    if (sz == 3 && n->op == 2) return false; /* no mul.2d on NEON */
+                    if (n->right < 0 || n->right >= i) return false;
+                }
+                if (!n->uniform) {
+                    if (dag->nodes[n->left].uniform) needed_uni_vec[n->left] = 1;
+                    if (n->op < 7 && dag->nodes[n->right].uniform) needed_uni_vec[n->right] = 1;
+                }
+                break;
+            case PJ_ARITH_NODE_COMPARE: {
                 if (n->left < 0 || n->left >= i || n->right < 0 || n->right >= i) return false;
+                me_cmp_kind ck = (me_cmp_kind)n->op;
+                if (ck != ME_CMP_EQ && ck != ME_CMP_NE && ck != ME_CMP_LT &&
+                    ck != ME_CMP_LE && ck != ME_CMP_GT && ck != ME_CMP_GE) return false;
+                if (is_float && (ck == ME_CMP_LT || ck == ME_CMP_LE || ck == ME_CMP_GT || ck == ME_CMP_GE)) {
+                    scalar_only = true;
+                }
                 if (!n->uniform) {
                     if (dag->nodes[n->left].uniform) needed_uni_vec[n->left] = 1;
                     if (dag->nodes[n->right].uniform) needed_uni_vec[n->right] = 1;
                 }
                 break;
-            case PJ_ARITH_NODE_COMPARE:
-                if (i != dag->root || !is_float) return false;
-                if (n->left < 0 || n->left >= i || n->right < 0 || n->right >= i) return false;
-                if (dag->nodes[n->left].uniform) needed_uni_vec[n->left] = 1;
-                if (dag->nodes[n->right].uniform) needed_uni_vec[n->right] = 1;
+            }
+            case PJ_ARITH_NODE_SELECT:
+                if (n->cond < 0 || n->cond >= i || n->left < 0 || n->left >= i ||
+                    n->right < 0 || n->right >= i) return false;
+                if (dag->nodes[n->cond].kind != PJ_ARITH_NODE_COMPARE) return false;
+                if (!n->uniform) {
+                    if (dag->nodes[n->cond].uniform) needed_uni_vec[n->cond] = 1;
+                    if (dag->nodes[n->left].uniform) needed_uni_vec[n->left] = 1;
+                    if (dag->nodes[n->right].uniform) needed_uni_vec[n->right] = 1;
+                }
                 break;
             default:
                 return false;
+        }
+    }
+    /* Uniform ordered float compare inside SELECT isn't vectorized either; decline. */
+    for (int i = 0; i < dag->count; i++) {
+        const pj_arith_node *n = &dag->nodes[i];
+        if (n->uniform && n->kind == PJ_ARITH_NODE_COMPARE && is_float) {
+            me_cmp_kind ck = (me_cmp_kind)n->op;
+            if (ck != ME_CMP_EQ && ck != ME_CMP_NE) return false;
         }
     }
 
@@ -747,31 +1137,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
         }
     }
 
-    int rem_uses[ME_PJ_ARITH_MAX_NODES];
-    memset(rem_uses, 0, sizeof(rem_uses));
-    rem_uses[dag->root] = 1;
-    for (int i = 0; i < dag->count; i++) {
-        const pj_arith_node *n = &dag->nodes[i];
-        if (n->uniform) continue;
-        if (n->kind == PJ_ARITH_NODE_UNARY && n->left >= 0) rem_uses[n->left]++;
-        else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (n->left >= 0) rem_uses[n->left]++;
-            if (n->right >= 0) rem_uses[n->right]++;
-        }
-    }
-    int cur_live = 0, peak_live = 0;
-    for (int i = 0; i < dag->count; i++) {
-        const pj_arith_node *n = &dag->nodes[i];
-        if (n->uniform) continue;
-        cur_live++;
-        if (cur_live > peak_live) peak_live = cur_live;
-        if (n->kind == PJ_ARITH_NODE_UNARY && !dag->nodes[n->left].uniform) {
-            if (--rem_uses[n->left] == 0) cur_live--;
-        } else if (n->kind == PJ_ARITH_NODE_BINARY || n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (!dag->nodes[n->left].uniform && --rem_uses[n->left] == 0) cur_live--;
-            if (!dag->nodes[n->right].uniform && --rem_uses[n->right] == 0) cur_live--;
-        }
-    }
+    int peak_live = neon_peak_live_inplace(dag);
 
     int avail = NEON_MAX_VREGS - n_uni_vec;
     int unroll = 0;
@@ -807,8 +1173,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
 
     if (!scalar_only) {
         int main_step = unroll * lanes;
-        int main_in_bytes = unroll * 16;
-        int main_out_bytes = is_compare ? main_step : main_in_bytes;
+        int main_out_bytes = is_compare ? main_step : (unroll * 16);
         emit(&b, enc_cmp_x_imm(4, main_step));
         int br_skip_main = b.count;
         emit(&b, enc_bcond(11, 0));
@@ -817,7 +1182,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
             return false;
         }
         for (int a = 0; a < n_array; a++) {
-            emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], main_in_bytes));
+            emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], main_step * array_elem_bytes[a]));
         }
         emit(&b, enc_add_x_imm(6, 6, main_out_bytes));
         emit(&b, enc_subs_x_imm(4, 4, main_step));
@@ -835,7 +1200,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
                 return false;
             }
             for (int a = 0; a < n_array; a++) {
-                emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], 16));
+                emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], lanes * array_elem_bytes[a]));
             }
             emit(&b, enc_add_x_imm(6, 6, vec1_out_bytes));
             emit(&b, enc_subs_x_imm(4, 4, lanes));
@@ -853,7 +1218,7 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
         return false;
     }
     for (int a = 0; a < n_array; a++) {
-        emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], elem_bytes));
+        emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], array_elem_bytes[a]));
     }
     emit(&b, enc_add_x_imm(6, 6, out_elem_bytes));
     emit(&b, enc_subs_x_imm(4, 4, 1));

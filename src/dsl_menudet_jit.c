@@ -1885,6 +1885,78 @@ static bool pj_arith_bridge_enabled(void) {
     return true;
 }
 
+static bool pj_arith_node_is_exact_widen(me_dtype src, me_dtype dst) {
+    if (src == ME_FLOAT32 && dst == ME_FLOAT64) return true;
+    if (dst == ME_FLOAT32) {
+        return src == ME_INT8 || src == ME_UINT8 || src == ME_INT16 || src == ME_UINT16;
+    }
+    if (dst == ME_FLOAT64) {
+        return src == ME_INT8 || src == ME_UINT8 || src == ME_INT16 || src == ME_UINT16 ||
+               src == ME_INT32 || src == ME_UINT32;
+    }
+    return false;
+}
+
+static bool pj_arith_branch_is_pure_ex(const pj_arith_dag *dag, int idx, int g0, int g1, int depth) {
+    if (idx < 0 || idx >= dag->count || depth > 64) return false;
+    if (idx == g0 || idx == g1) return true; /* already evaluated unconditionally by SELECT cond */
+    const pj_arith_node *n = &dag->nodes[idx];
+    switch (n->kind) {
+        case PJ_ARITH_NODE_VAR:
+        case PJ_ARITH_NODE_UNIFORM_VAR:
+        case PJ_ARITH_NODE_LITERAL:
+            return true;
+        case PJ_ARITH_NODE_UNIFORM_CONVERSION:
+            return !pj_float(dag->dtype) || pj_arith_node_is_exact_widen(n->src_dtype, dag->dtype);
+        case PJ_ARITH_NODE_ARRAY_CONVERT:
+            return !pj_float(dag->dtype) || pj_arith_node_is_exact_widen(n->src_dtype, dag->dtype);
+        case PJ_ARITH_NODE_UNARY:
+            if (n->op == 0 || n->op == 1 || n->op == 3) {
+                return pj_arith_branch_is_pure_ex(dag, n->left, g0, g1, depth + 1);
+            }
+            return false; /* sqrt can raise FE_INVALID / FE_INEXACT */
+        case PJ_ARITH_NODE_BINARY:
+            if (pj_integer(dag->dtype)) {
+                return pj_arith_branch_is_pure_ex(dag, n->left, g0, g1, depth + 1) &&
+                       pj_arith_branch_is_pure_ex(dag, n->right, g0, g1, depth + 1);
+            }
+            return false; /* float + - * / can raise FP flags */
+        case PJ_ARITH_NODE_COMPARE:
+            /* Integer compares never raise; float compares can raise on sNaN. */
+            return pj_integer(dag->dtype) &&
+                   pj_arith_branch_is_pure_ex(dag, n->left, g0, g1, depth + 1) &&
+                   pj_arith_branch_is_pure_ex(dag, n->right, g0, g1, depth + 1);
+        case PJ_ARITH_NODE_SELECT:
+            return pj_arith_branch_is_pure_ex(dag, n->cond, g0, g1, depth + 1) &&
+                   pj_arith_branch_is_pure_ex(dag, n->left, g0, g1, depth + 1) &&
+                   pj_arith_branch_is_pure_ex(dag, n->right, g0, g1, depth + 1);
+        default:
+            return false;
+    }
+}
+
+static bool pj_arith_select_is_pure(const pj_arith_dag *dag, int cond_idx, int left_idx, int right_idx) {
+    int g0 = dag->nodes[cond_idx].left;
+    int g1 = dag->nodes[cond_idx].right;
+    return pj_arith_branch_is_pure_ex(dag, left_idx, g0, g1, 0) &&
+           pj_arith_branch_is_pure_ex(dag, right_idx, g0, g1, 0);
+}
+
+static bool pj_arith_can_convert_array(me_dtype src, me_dtype dst) {
+    if (pj_integer(dst) && pj_integer(src)) {
+        return dtype_size(src) < dtype_size(dst) && (!pj_unsigned(dst) || pj_unsigned(src));
+    }
+    if (dst == ME_FLOAT32) {
+        return src == ME_INT8 || src == ME_UINT8 || src == ME_INT16 || src == ME_UINT16 ||
+               src == ME_INT32 || src == ME_UINT32;
+    }
+    if (dst == ME_FLOAT64) {
+        return src == ME_INT8 || src == ME_UINT8 || src == ME_INT16 || src == ME_UINT16 ||
+               src == ME_INT32 || src == ME_UINT32 || src == ME_FLOAT32;
+    }
+    return false;
+}
+
 static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_program *p,
                                      const me_expr *n, const int *local_node,
                                      const char **reason) {
@@ -1905,7 +1977,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         return -1;
     }
     bool comparison = is_comparison_node(n) && n->dtype == ME_BOOL &&
-        ARITY(n->type) == 2 && pj_float(dag->dtype);
+        ARITY(n->type) == 2 && (pj_float(dag->dtype) || pj_integer(dag->dtype));
     if (n->dtype != dag->dtype && !comparison) {
         *reason = "mixed-dtype";
         return -1;
@@ -1925,7 +1997,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 pj_arith_node *node = &dag->nodes[idx];
                 node->expr = n;
                 node->uses = 1;
-                node->temp_slot = node->left = node->right = node->scalar_id = -1;
+                node->temp_slot = node->left = node->right = node->cond = node->scalar_id = -1;
                 node->var_index = index;
                 node->src_dtype = arg->dtype;
                 node->kind = PJ_ARITH_NODE_UNIFORM_CONVERSION;
@@ -1991,7 +2063,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 pj_arith_node *node = &dag->nodes[idx];
                 node->expr = n;
                 node->uses = 1;
-                node->temp_slot = node->left = node->right = node->scalar_id = -1;
+                node->temp_slot = node->left = node->right = node->cond = node->scalar_id = -1;
                 node->kind = PJ_ARITH_NODE_LITERAL;
                 node->uniform = true;
                 node->lit_bits = lit_bits;
@@ -2000,10 +2072,9 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         }
     }
 
-    if (pj_integer(dag->dtype) && IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1) {
+    if (IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1) {
         const me_expr *arg = n->parameters[0];
-        if (arg && pj_integer(arg->dtype) && dtype_size(arg->dtype) < dtype_size(dag->dtype) &&
-            (!pj_unsigned(dag->dtype) || pj_unsigned(arg->dtype)) &&
+        if (arg && pj_arith_can_convert_array(arg->dtype, dag->dtype) &&
             TYPE_MASK(arg->type) == ME_VARIABLE && is_synthetic_address(arg->bound)) {
             int index = (int)((const char *)arg->bound - synthetic_var_addresses);
             if (index >= 0 && index < p->n_inputs && !p->vars.uniform[index] &&
@@ -2012,9 +2083,10 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 pj_arith_node *node = &dag->nodes[idx];
                 node->expr = n;
                 node->uses = 1;
-                node->temp_slot = node->left = node->right = node->scalar_id = -1;
+                node->temp_slot = node->left = node->right = node->cond = node->scalar_id = -1;
                 node->var_index = index;
-                node->kind = PJ_ARITH_NODE_INTEGER_WIDEN;
+                node->src_dtype = arg->dtype;
+                node->kind = PJ_ARITH_NODE_ARRAY_CONVERT;
                 return idx;
             }
         }
@@ -2060,6 +2132,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         node->temp_slot = -1;
         node->left = -1;
         node->right = -1;
+        node->cond = -1;
         node->scalar_id = -1;
         node->var_index = var_idx;
         node->kind = vkind;
@@ -2116,6 +2189,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         node->temp_slot = -1;
         node->left = -1;
         node->right = -1;
+        node->cond = -1;
         node->scalar_id = -1;
         node->kind = PJ_ARITH_NODE_LITERAL;
         node->uniform = true;
@@ -2138,17 +2212,27 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         }
 
         const char *op = me_menudet_operator(n);
+        const char *math = op ? NULL : me_menudet_math_name(n);
         int64_t exponent;
-        bool square=dsl_menudet_integer_power(n,&exponent) && exponent == 2;
-        if (square) op="*";
-        if (!op) {
-            *reason = "unsupported-op";
-            return -1;
+        bool square = dsl_menudet_integer_power(n, &exponent) && exponent == 2;
+        if (square) {
+            op = "*";
+            math = NULL;
         }
         int arity = ARITY(n->type);
         if (arity == 1) {
-            if (strcmp(op, "-") != 0) {
+            int uop = -1;
+            if (op && strcmp(op, "-") == 0) uop = 0;
+            else if (op && strcmp(op, "~") == 0 && pj_integer(dag->dtype)) uop = 3;
+            else if (math && pj_float(dag->dtype) &&
+                     (!strcmp(math, "fabs") || !strcmp(math, "floating_abs"))) uop = 1;
+            else if (math && pj_float(dag->dtype) && !strcmp(math, "sqrt")) uop = 2;
+            if (uop < 0) {
                 *reason = "unsupported-op";
+                return -1;
+            }
+            if (uop == 3 && ((const me_expr *)n->parameters[0])->dtype != dag->dtype) {
+                *reason = "mixed-dtype";
                 return -1;
             }
             int left_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[0], local_node, reason);
@@ -2156,7 +2240,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
             if (local_node) {
                 for (int i = 0; i < dag->count; i++) {
                     if (dag->nodes[i].kind == PJ_ARITH_NODE_UNARY &&
-                        dag->nodes[i].op == 0 && dag->nodes[i].left == left_idx) {
+                        dag->nodes[i].op == uop && dag->nodes[i].left == left_idx) {
                         dag->nodes[i].uses++;
                         return i;
                     }
@@ -2172,17 +2256,74 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
             node->uses = 1;
             node->temp_slot = -1;
             node->right = -1;
+            node->cond = -1;
             node->scalar_id = -1;
             node->kind = PJ_ARITH_NODE_UNARY;
-            node->op = 0; /* neg */
+            node->op = uop;
             node->left = left_idx;
             node->uniform = dag->nodes[left_idx].uniform;
             return idx;
         }
+        if (arity == 3 && op && strcmp(op, "where") == 0) {
+            const me_expr *ce = (const me_expr *)n->parameters[0];
+            const me_expr *te = (const me_expr *)n->parameters[1];
+            const me_expr *fe = (const me_expr *)n->parameters[2];
+            if (!ce || !is_comparison_node(ce) || ce->dtype != ME_BOOL || ARITY(ce->type) != 2 ||
+                !te || !fe || te->dtype != dag->dtype || fe->dtype != dag->dtype) {
+                *reason = "unsupported-op";
+                return -1;
+            }
+            const me_expr *c0 = (const me_expr *)ce->parameters[0];
+            const me_expr *c1 = (const me_expr *)ce->parameters[1];
+            if (!c0 || !c1 || c0->dtype != dag->dtype || c1->dtype != dag->dtype) {
+                *reason = "mixed-dtype";
+                return -1;
+            }
+            int cond_idx = pj_arith_find_or_add_node(dag, p, ce, local_node, reason);
+            if (cond_idx < 0) return -1;
+            int left_idx = pj_arith_find_or_add_node(dag, p, te, local_node, reason);
+            if (left_idx < 0) return -1;
+            int right_idx = pj_arith_find_or_add_node(dag, p, fe, local_node, reason);
+            if (right_idx < 0) return -1;
+            if (p->fp_mode == ME_DSL_FP_STRICT &&
+                !pj_arith_select_is_pure(dag, cond_idx, left_idx, right_idx)) {
+                *reason = "impure-where";
+                return -1;
+            }
+            if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
+                *reason = "too-many-temps";
+                return -1;
+            }
+            int idx = dag->count++;
+            pj_arith_node *node = &dag->nodes[idx];
+            node->expr = n;
+            node->uses = 1;
+            node->temp_slot = -1;
+            node->scalar_id = -1;
+            node->kind = PJ_ARITH_NODE_SELECT;
+            node->cond = cond_idx;
+            node->left = left_idx;
+            node->right = right_idx;
+            node->uniform = dag->nodes[cond_idx].uniform &&
+                            dag->nodes[left_idx].uniform &&
+                            dag->nodes[right_idx].uniform;
+            return idx;
+        }
+        if (!op) {
+            *reason = "unsupported-op";
+            return -1;
+        }
         if (arity == 2) {
             int op_code;
-            if (comparison) op_code = (int)comparison_kind(n->function);
-            else if (strcmp(op, "+") == 0) op_code = 0;
+            if (comparison) {
+                const me_expr *c0 = (const me_expr *)n->parameters[0];
+                const me_expr *c1 = (const me_expr *)n->parameters[1];
+                if (!c0 || !c1 || c0->dtype != dag->dtype || c1->dtype != dag->dtype) {
+                    *reason = "mixed-dtype";
+                    return -1;
+                }
+                op_code = (int)comparison_kind(n->function);
+            } else if (strcmp(op, "+") == 0) op_code = 0;
             else if (strcmp(op, "-") == 0) op_code = 1;
             else if (strcmp(op, "*") == 0) op_code = 2;
             else if (strcmp(op, "/") == 0) {
@@ -2191,16 +2332,39 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                     return -1;
                 }
                 op_code = 3;
+            } else if (pj_integer(dag->dtype) && strcmp(op, "&") == 0) op_code = 4;
+            else if (pj_integer(dag->dtype) && strcmp(op, "|") == 0) op_code = 5;
+            else if (pj_integer(dag->dtype) && strcmp(op, "^") == 0) op_code = 6;
+            else if (pj_integer(dag->dtype) && (!strcmp(op, "<<") || !strcmp(op, ">>"))) {
+                const me_expr *rhs = (const me_expr *)n->parameters[1];
+                int bits = (int)(dtype_size(dag->dtype) * 8);
+                if (!rhs || TYPE_MASK(rhs->type) != ME_CONSTANT ||
+                    !(rhs->flags & ME_EXPR_FLAG_INTEGER_LITERAL) ||
+                    (rhs->flags & ME_EXPR_FLAG_NEGATIVE_LITERAL) ||
+                    rhs->integer_magnitude >= (uint64_t)bits) {
+                    *reason = "unsupported-shift";
+                    return -1;
+                }
+                op_code = (!strcmp(op, "<<")) ? 7 : 8;
             } else {
                 *reason = "unsupported-op";
                 return -1;
             }
+            if (op_code >= 4 && op_code <= 6) {
+                const me_expr *a0 = (const me_expr *)n->parameters[0];
+                const me_expr *a1 = (const me_expr *)n->parameters[1];
+                if (!a0 || !a1 || a0->dtype != dag->dtype || a1->dtype != dag->dtype) {
+                    *reason = "mixed-dtype";
+                    return -1;
+                }
+            }
             int left_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[0], local_node, reason);
             if (left_idx < 0) return -1;
-            int right_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[square ? 0 : 1], local_node, reason);
-            if (right_idx < 0) return -1;
+            int right_idx = (op_code == 7 || op_code == 8) ? -1 :
+                pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[square ? 0 : 1], local_node, reason);
+            if (op_code != 7 && op_code != 8 && right_idx < 0) return -1;
             pj_arith_node_kind bkind = comparison ? PJ_ARITH_NODE_COMPARE : PJ_ARITH_NODE_BINARY;
-            if (local_node && !comparison) {
+            if (local_node && !comparison && op_code < 7) {
                 for (int i = 0; i < dag->count; i++) {
                     if (dag->nodes[i].kind == bkind && dag->nodes[i].op == op_code &&
                         dag->nodes[i].left == left_idx && dag->nodes[i].right == right_idx) {
@@ -2218,12 +2382,18 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
             node->expr = n;
             node->uses = 1;
             node->temp_slot = -1;
+            node->cond = -1;
             node->scalar_id = -1;
             node->kind = bkind;
             node->op = op_code;
             node->left = left_idx;
             node->right = right_idx;
-            node->uniform = dag->nodes[left_idx].uniform && dag->nodes[right_idx].uniform;
+            if (op_code == 7 || op_code == 8) {
+                node->lit_bits = ((const me_expr *)n->parameters[1])->integer_magnitude;
+                node->uniform = dag->nodes[left_idx].uniform;
+            } else {
+                node->uniform = dag->nodes[left_idx].uniform && dag->nodes[right_idx].uniform;
+            }
             return idx;
         }
     }
@@ -2301,24 +2471,37 @@ static bool pj_match_arith_block(pj_arith_dag *dag, const me_dsl_compiled_progra
             return false;
         }
     }
-    if (p->block.stmts[nstmts - 1]->kind != ME_DSL_STMT_RETURN) {
+    if (p->block.stmts[nstmts - 1]->kind != ME_DSL_STMT_RETURN &&
+        p->block.stmts[nstmts - 1]->kind != ME_DSL_STMT_IF) {
         *reason = "control-flow";
         return false;
     }
-    const me_expr *root = p->block.stmts[nstmts - 1]->as.return_stmt.expr.expr;
+    const me_dsl_compiled_stmt *last_stmt = p->block.stmts[nstmts - 1];
+    const me_expr *root = NULL;
+    bool trailing_if = (last_stmt->kind == ME_DSL_STMT_IF);
+    if (trailing_if) {
+        if (!last_stmt->as.if_stmt.has_else || last_stmt->as.if_stmt.n_elifs != 0 ||
+            last_stmt->as.if_stmt.then_block.nstmts != 1 ||
+            last_stmt->as.if_stmt.else_block.nstmts != 1 ||
+            last_stmt->as.if_stmt.then_block.stmts[0]->kind != ME_DSL_STMT_RETURN ||
+            last_stmt->as.if_stmt.else_block.stmts[0]->kind != ME_DSL_STMT_RETURN) {
+            *reason = "control-flow";
+            return false;
+        }
+        root = last_stmt->as.if_stmt.then_block.stmts[0]->as.return_stmt.expr.expr;
+    } else {
+        root = last_stmt->as.return_stmt.expr.expr;
+    }
     if (!root) {
         *reason = "unsupported-leaf";
         return false;
     }
     bool has_locals = (nstmts > 1 || p->n_locals > 0);
     memset(dag, 0, sizeof(*dag));
-    bool comparison = is_comparison_node(root) && root->dtype == ME_BOOL && ARITY(root->type) == 2;
-    if (has_locals && comparison) {
-        *reason = "locals-compare";
-        return false;
-    }
+    bool comparison = !trailing_if && is_comparison_node(root) &&
+        root->dtype == ME_BOOL && ARITY(root->type) == 2;
     dag->dtype = comparison ? ((const me_expr *)root->parameters[0])->dtype : root->dtype;
-    if (comparison && (!pj_float(dag->dtype) ||
+    if (comparison && (!(pj_float(dag->dtype) || pj_integer(dag->dtype)) ||
         ((const me_expr *)root->parameters[1])->dtype != dag->dtype)) {
         *reason = "mixed-dtype";
         return false;
@@ -2401,9 +2584,55 @@ static bool pj_match_arith_block(pj_arith_dag *dag, const me_dsl_compiled_progra
         }
     }
 
-    int root_idx = pj_arith_find_or_add_node(dag, p, root, has_locals ? local_node : NULL, reason);
-    if (root_idx < 0) {
-        return false;
+    int root_idx = -1;
+    if (trailing_if) {
+        const me_expr *ce = last_stmt->as.if_stmt.cond.expr;
+        const me_expr *te = last_stmt->as.if_stmt.then_block.stmts[0]->as.return_stmt.expr.expr;
+        const me_expr *fe = last_stmt->as.if_stmt.else_block.stmts[0]->as.return_stmt.expr.expr;
+        if (!ce || !is_comparison_node(ce) || ce->dtype != ME_BOOL || ARITY(ce->type) != 2 ||
+            !te || !fe || te->dtype != dag->dtype || fe->dtype != dag->dtype) {
+            *reason = "control-flow";
+            return false;
+        }
+        const me_expr *c0 = (const me_expr *)ce->parameters[0];
+        const me_expr *c1 = (const me_expr *)ce->parameters[1];
+        if (!c0 || !c1 || c0->dtype != dag->dtype || c1->dtype != dag->dtype) {
+            *reason = "mixed-dtype";
+            return false;
+        }
+        int cond_idx = pj_arith_find_or_add_node(dag, p, ce, has_locals ? local_node : NULL, reason);
+        if (cond_idx < 0) return false;
+        int left_idx = pj_arith_find_or_add_node(dag, p, te, has_locals ? local_node : NULL, reason);
+        if (left_idx < 0) return false;
+        int right_idx = pj_arith_find_or_add_node(dag, p, fe, has_locals ? local_node : NULL, reason);
+        if (right_idx < 0) return false;
+        if (p->fp_mode == ME_DSL_FP_STRICT &&
+            !pj_arith_select_is_pure(dag, cond_idx, left_idx, right_idx)) {
+            *reason = "impure-where";
+            return false;
+        }
+        if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
+            *reason = "too-many-temps";
+            return false;
+        }
+        root_idx = dag->count++;
+        pj_arith_node *rn = &dag->nodes[root_idx];
+        rn->expr = te;
+        rn->uses = 1;
+        rn->temp_slot = -1;
+        rn->scalar_id = -1;
+        rn->kind = PJ_ARITH_NODE_SELECT;
+        rn->cond = cond_idx;
+        rn->left = left_idx;
+        rn->right = right_idx;
+        rn->uniform = dag->nodes[cond_idx].uniform &&
+                      dag->nodes[left_idx].uniform &&
+                      dag->nodes[right_idx].uniform;
+    } else {
+        root_idx = pj_arith_find_or_add_node(dag, p, root, has_locals ? local_node : NULL, reason);
+        if (root_idx < 0) {
+            return false;
+        }
     }
     if (has_locals) {
         /* Reject dead local assignments so potentially raising FP ops are not dropped. */
@@ -2420,6 +2649,10 @@ static bool pj_match_arith_block(pj_arith_dag *dag, const me_dsl_compiled_progra
             if (node->kind == PJ_ARITH_NODE_UNARY && node->left >= 0) {
                 dag->nodes[node->left].uses++;
             } else if (node->kind == PJ_ARITH_NODE_BINARY || node->kind == PJ_ARITH_NODE_COMPARE) {
+                if (node->left >= 0) dag->nodes[node->left].uses++;
+                if (node->right >= 0) dag->nodes[node->right].uses++;
+            } else if (node->kind == PJ_ARITH_NODE_SELECT) {
+                if (node->cond >= 0) dag->nodes[node->cond].uses++;
                 if (node->left >= 0) dag->nodes[node->left].uses++;
                 if (node->right >= 0) dag->nodes[node->right].uses++;
             }
@@ -2486,7 +2719,38 @@ static void pj_arith_emit_uniform_expr(const pj_arith_dag *dag, int idx, char *b
     }
 }
 
+static bool pj_arith_bridge_supported(const pj_arith_dag *dag) {
+    if (!dag || dag->count <= 0 || dag->root < 0 || dag->root >= dag->count) return false;
+    if (dag->nodes[dag->root].kind == PJ_ARITH_NODE_COMPARE && !pj_float(dag->dtype)) return false;
+    for (int i = 0; i < dag->count; i++) {
+        const pj_arith_node *n = &dag->nodes[i];
+        switch (n->kind) {
+            case PJ_ARITH_NODE_VAR:
+            case PJ_ARITH_NODE_UNIFORM_VAR:
+            case PJ_ARITH_NODE_UNIFORM_CONVERSION:
+            case PJ_ARITH_NODE_LITERAL:
+                break;
+            case PJ_ARITH_NODE_ARRAY_CONVERT:
+                if (!pj_integer(dag->dtype) || !pj_integer(n->src_dtype)) return false;
+                break;
+            case PJ_ARITH_NODE_UNARY:
+                if (n->op != 0) return false;
+                break;
+            case PJ_ARITH_NODE_BINARY:
+                if (n->op < 0 || n->op > 3) return false;
+                break;
+            case PJ_ARITH_NODE_COMPARE:
+                if (i != dag->root || !pj_float(dag->dtype)) return false;
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
 static bool pj_emit_arith_bridge(const pj_arith_dag *dag, me_dsl_compiled_program *p, pj_text *out) {
+    if (!pj_arith_bridge_supported(dag)) return false;
     if (!pj_append(out, "static int pj_unmasked(const void *const *inputs, void *restrict output, int64_t count) {\n"))
         return false;
     if (!pj_append(out, "    if (count <= 0) return 0;\n"))
@@ -2589,10 +2853,10 @@ static bool pj_emit_arith_bridge(const pj_arith_dag *dag, me_dsl_compiled_progra
                 snprintf(dst, sizeof(dst), "pj_tmp%d", node->temp_slot);
             }
 
-            if (node->kind == PJ_ARITH_NODE_INTEGER_WIDEN) {
+            if (node->kind == PJ_ARITH_NODE_ARRAY_CONVERT) {
                 if (!pj_append(out,
                     "        if (pj_t->integer_widen(%d, %d, pj_input_%d + s, %s, n)) return -1;\n",
-                    (int)((const me_expr *)node->expr->parameters[0])->dtype,
+                    (int)node->src_dtype,
                     (int)dag->dtype, node->var_index, dst)) return false;
                 continue;
             }
@@ -3086,6 +3350,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
         } else if (p->fp_mode != ME_DSL_FP_STRICT) {
             arith_rejection_reason = "non-strict-fp";
         } else if (pj_match_arith_block(&arith_dag, p, &arith_rejection_reason) &&
+                   pj_arith_bridge_supported(&arith_dag) &&
                    pj_arith_assign_temp_slots(&arith_dag, &arith_rejection_reason)) {
             if (pj_emit_arith_bridge(&arith_dag, p, &unmasked_bridge)) {
                 use_arith_bridge = true;
