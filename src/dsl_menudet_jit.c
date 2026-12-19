@@ -7,7 +7,7 @@
 #include "dsl_menudet_expr.h"
 #include "dsl_menudet_types.h"
 #include "dsl_menudet_batch.h"
-#include "dsl_menudet_neon.h"
+#include "dsl_menudet_simd.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1904,10 +1904,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
 
     /* A uniform integer-to-float conversion is non-failing and can execute
      * once after the unmasked kernel's positive-count guard. Keep the original
-     * source type and runtime cast (not a preparation-time rounded literal).
-     * Only direct uniform leaves qualify: checked/computed weak subtrees and
-     * per-lane casts still use the ordinary lowering. Masked kernels are not
-     * routed through this bridge, preserving participation and FP behavior. */
+     * source type and runtime cast (not a preparation-time rounded literal). */
     if (pj_float(dag->dtype) && IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1) {
         const me_expr *arg = n->parameters[0];
         if (arg && pj_integral(arg->dtype) && TYPE_MASK(arg->type) == ME_VARIABLE &&
@@ -1921,8 +1918,74 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 node->uses = 1;
                 node->temp_slot = node->left = node->right = node->scalar_id = -1;
                 node->var_index = index;
+                node->src_dtype = arg->dtype;
                 node->kind = PJ_ARITH_NODE_UNIFORM_CONVERSION;
                 node->uniform = true;
+                return idx;
+            }
+        }
+        /* Explicit constant float cast (e.g. float32(-0.0), float32(4.0), float64(1.5)).
+         * Admit only exact finite conversions so no FE_INEXACT flag is lost. */
+        if (arg && TYPE_MASK(arg->type) == ME_CONSTANT) {
+            uint64_t lit_bits = 0;
+            bool exact = false;
+            if (arg->flags & ME_EXPR_FLAG_INTEGER_LITERAL) {
+                uint64_t max_exact = (dag->dtype == ME_FLOAT32) ? (UINT64_C(1) << 24) : (UINT64_C(1) << 53);
+                if (pj_integer(arg->dtype) && arg->integer_magnitude <= max_exact) {
+                    bool neg = (arg->flags & ME_EXPR_FLAG_NEGATIVE_LITERAL) != 0;
+                    if (dag->dtype == ME_FLOAT32) {
+                        float fv = neg ? -(float)arg->integer_magnitude : (float)arg->integer_magnitude;
+                        uint32_t u = 0;
+                        memcpy(&u, &fv, sizeof(u));
+                        lit_bits = (uint64_t)u;
+                    } else {
+                        double dv = neg ? -(double)arg->integer_magnitude : (double)arg->integer_magnitude;
+                        memcpy(&lit_bits, &dv, sizeof(lit_bits));
+                    }
+                    exact = true;
+                }
+            } else if (arg->dtype == dag->dtype) {
+                if (dag->dtype == ME_FLOAT32 && isfinite(arg->literal_f32)) {
+                    uint32_t u = 0;
+                    memcpy(&u, &arg->literal_f32, sizeof(u));
+                    lit_bits = (uint64_t)u;
+                    exact = true;
+                } else if (dag->dtype == ME_FLOAT64 && isfinite(arg->value)) {
+                    memcpy(&lit_bits, &arg->value, sizeof(lit_bits));
+                    exact = true;
+                }
+            } else if (arg->dtype == ME_FLOAT64 && dag->dtype == ME_FLOAT32 && isfinite(arg->value)) {
+                /* Accept only if round-tripping through float32 is exact (no FE_INEXACT). */
+                float fv = (float)arg->value;
+                if (isfinite(fv) && (double)fv == arg->value) {
+                    uint32_t u = 0;
+                    memcpy(&u, &fv, sizeof(u));
+                    lit_bits = (uint64_t)u;
+                    exact = true;
+                }
+            } else if (arg->dtype == ME_FLOAT32 && dag->dtype == ME_FLOAT64 && isfinite(arg->literal_f32)) {
+                double dv = (double)arg->literal_f32;
+                memcpy(&lit_bits, &dv, sizeof(lit_bits));
+                exact = true;
+            }
+            if (exact) {
+                if (local_node) {
+                    for (int i = 0; i < dag->count; i++) {
+                        if (dag->nodes[i].kind == PJ_ARITH_NODE_LITERAL &&
+                            dag->nodes[i].lit_bits == lit_bits) {
+                            dag->nodes[i].uses++;
+                            return i;
+                        }
+                    }
+                }
+                int idx = dag->count++;
+                pj_arith_node *node = &dag->nodes[idx];
+                node->expr = n;
+                node->uses = 1;
+                node->temp_slot = node->left = node->right = node->scalar_id = -1;
+                node->kind = PJ_ARITH_NODE_LITERAL;
+                node->uniform = true;
+                node->lit_bits = lit_bits;
                 return idx;
             }
         }
@@ -2015,11 +2078,16 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 *reason = "unsupported-leaf";
                 return -1;
             }
+            if (n->flags & ME_EXPR_FLAG_NEGATIVE_LITERAL) {
+                lit_bits = 0ULL - n->integer_magnitude;
+            } else {
+                lit_bits = n->integer_magnitude;
+            }
         } else {
             *reason = "unsupported-leaf";
             return -1;
         }
-        if (local_node && pj_float(dag->dtype)) {
+        if (local_node) {
             for (int i = 0; i < dag->count; i++) {
                 if (dag->nodes[i].kind == PJ_ARITH_NODE_LITERAL &&
                     dag->nodes[i].lit_bits == lit_bits) {
@@ -2104,7 +2172,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         }
         if (arity == 2) {
             int op_code;
-            if (comparison) op_code = 0;
+            if (comparison) op_code = (int)comparison_kind(n->function);
             else if (strcmp(op, "+") == 0) op_code = 0;
             else if (strcmp(op, "-") == 0) op_code = 1;
             else if (strcmp(op, "*") == 0) op_code = 2;
@@ -2440,14 +2508,19 @@ static bool pj_emit_arith_bridge(const pj_arith_dag *dag, me_dsl_compiled_progra
             char val_str[128];
             const me_expr *n = node->expr;
             if (pj_float(dag->dtype)) {
-                double val = (dag->dtype == ME_FLOAT32) ? (double)n->literal_f32 : n->value;
+                double val;
+                if (dag->dtype == ME_FLOAT32) {
+                    uint32_t u = (uint32_t)node->lit_bits;
+                    float fv = 0.0f;
+                    memcpy(&fv, &u, sizeof(fv));
+                    val = (double)fv;
+                } else {
+                    memcpy(&val, &node->lit_bits, sizeof(val));
+                }
                 snprintf(val_str, sizeof(val_str), "((%s)%a)", dag->var_type, val);
             } else {
-                if (n->flags & ME_EXPR_FLAG_NEGATIVE_LITERAL) {
-                    snprintf(val_str, sizeof(val_str), "pj_%s(0ULL-%lluULL)", dag->var_type, (unsigned long long)n->integer_magnitude);
-                } else {
-                    snprintf(val_str, sizeof(val_str), "pj_%s(%lluULL)", dag->var_type, (unsigned long long)n->integer_magnitude);
-                }
+                snprintf(val_str, sizeof(val_str), "pj_%s(%lluULL)",
+                         dag->var_type, (unsigned long long)node->lit_bits);
             }
             if (!pj_append(out, "    const %s pj_c%d = %s;\n", dag->var_type, node->scalar_id, val_str))
                 return false;
@@ -3315,9 +3388,9 @@ void dsl_menudet_prepare_jit_constants(me_dsl_compiled_program *p,
     dsl_try_prepare_jit_runtime(p);
 }
 
-bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *p) {
+bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
 #ifndef __EMSCRIPTEN__
-    if (!p || p->jit_neon_fn ||
+    if (!p || p->jit_simd_fn ||
         p->semantic_profile != ME_DSL_PROFILE_MENUDET_0_1 ||
         p->jit_request_mode != ME_JIT_ON ||
         !p->guaranteed_return ||
@@ -3333,7 +3406,7 @@ bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *p) {
     if (!pj_match_arith_block(&dag, p, &reason)) {
         return false;
     }
-    return dsl_menudet_try_emit_neon(p, &dag);
+    return dsl_menudet_try_emit_simd(p, &dag);
 #else
     (void)p;
     return false;
@@ -3341,7 +3414,7 @@ bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *p) {
 }
 
 void dsl_menudet_prepare_jit(me_dsl_compiled_program *p) {
-    if (dsl_menudet_try_prepare_neon(p)) {
+    if (dsl_menudet_try_prepare_simd(p)) {
         return;
     }
     dsl_menudet_prepare_jit_source(p);

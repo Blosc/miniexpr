@@ -38,8 +38,8 @@ void dsl_menudet_prepare_jit_constants(me_dsl_compiled_program *program,
     const int64_t *values, const bool *known);
 void dsl_menudet_prepare_jit_constants_source(me_dsl_compiled_program *program,
     const int64_t *values, const bool *known);
-bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *program);
-void dsl_menudet_neon_free(me_dsl_compiled_program *program);
+bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *program);
+void dsl_menudet_simd_free(me_dsl_compiled_program *program);
 
 int private_compile_ex(const char *expression, const me_variable *variables, int var_count,
                        void *output, int nitems, me_dtype dtype, int *error, me_expr **out);

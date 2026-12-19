@@ -8,12 +8,15 @@
   See LICENSE.txt for details about copyright and rights to use.
 **********************************************************************/
 
-#ifndef MINIEXPR_DSL_MENUDET_NEON_H
-#define MINIEXPR_DSL_MENUDET_NEON_H
+#ifndef MINIEXPR_DSL_MENUDET_SIMD_H
+#define MINIEXPR_DSL_MENUDET_SIMD_H
 
 #include "dsl_compile_internal.h"
+#include "functions.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define ME_PJ_ARITH_MAX_NODES 128
 
@@ -31,7 +34,7 @@ typedef enum {
 typedef struct {
     const me_expr *expr;
     pj_arith_node_kind kind;
-    int op;          /* unary: 0=neg; binary: 0=add, 1=sub, 2=mul, 3=div */
+    int op;            /* unary: 0=neg; binary: 0=add,1=sub,2=mul,3=div; compare: me_cmp_kind */
     int left;
     int right;
     bool uniform;
@@ -39,7 +42,8 @@ typedef struct {
     int temp_slot;
     int var_index;
     int scalar_id;
-    uint64_t lit_bits; /* exact IEEE-754 bit pattern for floating literals */
+    me_dtype src_dtype; /* source dtype for PJ_ARITH_NODE_UNIFORM_CONVERSION */
+    uint64_t lit_bits;  /* exact IEEE-754 bits (float) or 2's-complement bits (int) */
 } pj_arith_node;
 
 typedef struct {
@@ -56,15 +60,29 @@ typedef struct {
     int strip;
 } pj_arith_dag;
 
-/* Returns true and populates program->jit_neon_fn / jit_neon_mem /
- * jit_neon_mem_size and program->jit_kernel_fn when eligible. */
-bool dsl_menudet_try_emit_neon(me_dsl_compiled_program *program, const pj_arith_dag *dag);
+static inline bool dsl_menudet_simd_env_enabled(const char *arch_env) {
+    const char *env = getenv("ME_DSL_JIT_SIMD_FUSED");
+    if (env && strcmp(env, "0") == 0) {
+        return false;
+    }
+    if (arch_env) {
+        env = getenv(arch_env);
+        if (env && strcmp(env, "0") == 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
-/* Releases executable memory owned by program->jit_neon_mem, if any. */
-void dsl_menudet_neon_free(me_dsl_compiled_program *program);
+/* Returns true and populates program->jit_simd_fn / jit_simd_mem /
+ * jit_simd_mem_size and program->jit_kernel_fn when eligible. */
+bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *program, const pj_arith_dag *dag);
+
+/* Releases executable memory owned by program->jit_simd_mem, if any. */
+void dsl_menudet_simd_free(me_dsl_compiled_program *program);
 
 /* Convenience entry point matching the compiled program's straight-line
- * arithmetic block directly and emitting ARM64 NEON when eligible. */
-bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *program);
+ * arithmetic block directly and emitting fused SIMD when eligible. */
+bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *program);
 
 #endif

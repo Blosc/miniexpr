@@ -1623,7 +1623,7 @@ static int dsl_eval_program_impl(const me_dsl_compiled_program *program,
          * reduction must traverse the original group, not that synthetic slot. */
         int jit_nitems = program->output_is_scalar ? group_nitems : nitems;
         if (n_vars && !vars_block) return ME_EVAL_ERR_VAR_MISMATCH;
-        if (program->jit_neon_fn && !program->output_is_scalar) {
+        if (program->jit_simd_fn && !program->output_is_scalar) {
             const void *fast_inputs[ME_MAX_VARS + 1];
             for (int i = 0; i < n_vars; i++) {
                 if (jit_nitems && !vars_block[i]) return ME_EVAL_ERR_VAR_MISMATCH;
@@ -1636,7 +1636,7 @@ static int dsl_eval_program_impl(const me_dsl_compiled_program *program,
                 if (descriptor && descriptor->actual_backend) {
                     *descriptor->actual_backend = ME_BACKEND_JIT;
                 }
-                rc = program->jit_neon_fn(fast_inputs, output_block, (int64_t)jit_nitems);
+                rc = program->jit_simd_fn(fast_inputs, output_block, (int64_t)jit_nitems);
                 if (!dsl_menudet_fp_end(&saved)) rc = ME_EVAL_ERR_INVALID_ARG;
             }
             return rc == ME_EVAL_SUCCESS ? ME_EVAL_SUCCESS : ME_EVAL_ERR_INVALID_ARG;

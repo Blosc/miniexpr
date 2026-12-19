@@ -5,7 +5,7 @@
 #include "miniexpr_kernel.h"
 #include "miniexpr_kernel_internal.h"
 #include "dsl_compile_internal.h"
-#include "dsl_menudet_neon.h"
+#include "dsl_menudet_simd.h"
 #include "dsl_eval_internal.h"
 #include "dsl_jit_runtime_internal.h"
 #include "dsl_menudet_expr.h"
@@ -470,7 +470,7 @@ static me_status kernel_prepare(const char *version, const char *source,
             }
             if (any) dsl_menudet_prepare_jit_constants_source(kernel->program, values, known);
         }
-        if (!kernel->program->jit_kernel_fn && !dsl_menudet_try_prepare_neon(kernel->program)) {
+        if (!kernel->program->jit_kernel_fn && !dsl_menudet_try_prepare_simd(kernel->program)) {
             dsl_try_prepare_jit_runtime(kernel->program);
         }
         if (!dsl_menudet_fp_end(&saved)) {

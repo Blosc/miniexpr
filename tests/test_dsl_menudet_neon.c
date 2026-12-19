@@ -49,9 +49,10 @@ static void check_f32(const char *name, const char *src,
         fprintf(stderr, "FAIL prepare %s: %d %s\n", name, st, err.message);
         exit(1);
     }
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-    if (expect_neon && !getenv("ME_DSL_JIT_NEON_FUSED")) {
-        assert(k->program->jit_neon_fn != NULL);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+    if (expect_neon && !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
+        !getenv("ME_DSL_JIT_AVX2_FUSED")) {
+        assert(k->program->jit_simd_fn != NULL);
     }
 #else
     (void)expect_neon;
@@ -154,8 +155,9 @@ static void check_f64_ops_and_exceptions(void) {
     me_kernel *k = NULL;
     me_error err = {0};
     assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-    if (!getenv("ME_DSL_JIT_NEON_FUSED")) assert(k->program->jit_neon_fn != NULL);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+    if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
+        !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
 #endif
 
     double a[19], b[19], out_jit[21], out_ref[21];
@@ -237,9 +239,9 @@ static void check_all_zero_mask_uniform_div0(void) {
     me_fp_status fp = {0};
     me_run_options run = ME_RUN_OPTIONS_INITIALIZER; run.fp_status = &fp;
     assert(me_eval_block(k, &bin, 1, (me_mut_buffer){out, sizeof(out)}, &blk, &run, &err) == ME_SUCCESS);
-    /* The fused NEON emitter evaluates uniform ops lazily on the first active lane;
+    /* The fused SIMD emitter evaluates uniform ops lazily on the first active lane;
      * older TCC pj_masked evaluates uniform_setup eagerly (pre-existing). */
-    if (k->program->jit_neon_fn) {
+    if (k->program->jit_simd_fn) {
         assert(fp.flags == 0); /* uniform 1/0 must NOT fire when all lanes are masked out! */
     }
     /* With one active lane, divide-by-zero flag MUST fire. */
@@ -271,8 +273,9 @@ static void check_f64_sweep(const char *name, const char *src,
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     me_kernel *k = NULL; me_error err = {0};
     assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-    if (!getenv("ME_DSL_JIT_NEON_FUSED")) assert(k->program->jit_neon_fn != NULL);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+    if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
+        !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
 #endif
     size_t alloc = n + 4;
     double *bufs[10];
@@ -337,7 +340,7 @@ static void check_fallbacks(void) {
     me_kernel *k = NULL; me_error err = {0};
     assert(me_prepare_menudet("0.2", "def k(x):\n    dead = x / 0.0\n    return x\n",
                               &sig, &opts, &k, &err) == ME_SUCCESS && k);
-    assert(k->program->jit_neon_fn == NULL);
+    assert(k->program->jit_simd_fn == NULL);
     float x[5] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f}, out[5] = {0};
     me_buffer bin = {x, sizeof(x)};
     me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = 5;
@@ -363,7 +366,7 @@ static void check_fallbacks(void) {
         "def k(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10):\n"
         "    return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10\n",
         &sig, &opts, &k, &err) == ME_SUCCESS && k);
-    assert(k->program->jit_neon_fn == NULL);
+    assert(k->program->jit_simd_fn == NULL);
     blk.nitems = 17;
     assert(me_eval_block(k, mbufs11, 11, (me_mut_buffer){out11, sizeof(out11)}, &blk, NULL, &err) == ME_SUCCESS);
     for (int i = 0; i < 17; i++) {
@@ -435,6 +438,185 @@ static void check_multithreaded(void) {
     me_kernel_free(k);
 }
 
+static void check_uniform_conversion(void) {
+    int64_t cap_i = 7;
+    const char *src = "def k(x, c):\n    return x + c\n";
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
+    for (int f64 = 0; f64 <= 1; f64++) {
+        me_dtype dt = f64 ? ME_FLOAT64 : ME_FLOAT32;
+        size_t es = f64 ? 8 : 4;
+        me_input_spec in = {"x", dt, 0};
+        me_capture cap = {{"c", ME_INT64, 0}, &cap_i, ME_CAPTURE_WEAK};
+        me_signature sig = ME_SIGNATURE_INITIALIZER;
+        sig.inputs = &in; sig.ninputs = 1; sig.captures = &cap; sig.ncaptures = 1;
+        sig.output_dtype = dt; sig.cardinality = ME_ELEMENTWISE;
+        me_kernel *k = NULL; me_error err = {0};
+        assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
+            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
+#endif
+        const size_t n = 35;
+        uint8_t x[35 * 8], oj[35 * 8], orf[35 * 8];
+        for (size_t i = 0; i < n; i++) {
+            if (f64) ((double *)x)[i] = (double)i * 0.25 - 4.0;
+            else ((float *)x)[i] = (float)i * 0.25f - 4.0f;
+        }
+        me_buffer bin = {x, n * es};
+        me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
+        me_fp_status fj = {0}, fr = {0};
+        me_run_options rj = ME_RUN_OPTIONS_INITIALIZER, rr = ME_RUN_OPTIONS_INITIALIZER;
+        rj.fp_status = &fj; rr.fp_status = &fr; rr.execution = ME_RUN_INTERPRET;
+        assert(me_eval_block(k, &bin, 1, (me_mut_buffer){oj, n * es}, &blk, &rj, &err) == ME_SUCCESS);
+        assert(me_eval_block(k, &bin, 1, (me_mut_buffer){orf, n * es}, &blk, &rr, &err) == ME_SUCCESS);
+        assert(memcmp(oj, orf, n * es) == 0);
+        assert(fj.flags == fr.flags);
+        me_kernel_free(k);
+    }
+}
+
+static void check_float_compares(void) {
+    const char *ops[6] = {"==", "!=", "<", "<=", ">", ">="};
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
+    for (int f64 = 0; f64 <= 1; f64++) {
+        me_dtype dt = f64 ? ME_FLOAT64 : ME_FLOAT32;
+        size_t es = f64 ? 8 : 4;
+        const size_t n = 37;
+        uint8_t abuf[37 * 8], bbuf[37 * 8];
+        /* Include qNaN (no flag!), sNaN (raises FE_INVALID!), -0 vs +0, +-Inf, normal values. */
+        uint32_t qnan32 = UINT32_C(0x7fc00000), snan32 = UINT32_C(0x7f801234);
+        uint64_t qnan64 = UINT64_C(0x7ff8000000000000), snan64 = UINT64_C(0x7ff0000000001234);
+        for (size_t i = 0; i < n; i++) {
+            if (f64) {
+                double av = (double)((int)i - 18) * 0.5, bv = (double)((int)(i * 3 % 37) - 18) * 0.5;
+                if (i == 0) { av = -0.0; bv = 0.0; }
+                else if (i == 1) { av = INFINITY; bv = INFINITY; }
+                else if (i == 2) { av = -INFINITY; bv = INFINITY; }
+                else if (i == 3) { memcpy(&av, &qnan64, 8); bv = 1.0; }
+                else if (i == 4) { memcpy(&av, &snan64, 8); bv = 1.0; }
+                ((double *)abuf)[i] = av; ((double *)bbuf)[i] = bv;
+            } else {
+                float av = (float)((int)i - 18) * 0.5f, bv = (float)((int)(i * 3 % 37) - 18) * 0.5f;
+                if (i == 0) { av = -0.0f; bv = 0.0f; }
+                else if (i == 1) { av = INFINITY; bv = INFINITY; }
+                else if (i == 2) { av = -INFINITY; bv = INFINITY; }
+                else if (i == 3) { memcpy(&av, &qnan32, 4); bv = 1.0f; }
+                else if (i == 4) { memcpy(&av, &snan32, 4); bv = 1.0f; }
+                ((float *)abuf)[i] = av; ((float *)bbuf)[i] = bv;
+            }
+        }
+        uint8_t mask_no_snan[37], mask_with_qnan[37];
+        for (size_t i = 0; i < n; i++) {
+            mask_no_snan[i] = (i != 4);
+            mask_with_qnan[i] = (i == 0 || i == 3 || i == 5 || i == 10);
+        }
+        for (int oi = 0; oi < 6; oi++) {
+            char src[128];
+            snprintf(src, sizeof(src), "def k(a, b):\n    return (a + b) %s (a - b)\n", ops[oi]);
+            me_input_spec ins[2] = {{"a", dt, 0}, {"b", dt, 0}};
+            me_signature sig = ME_SIGNATURE_INITIALIZER;
+            sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = ME_BOOL; sig.cardinality = ME_ELEMENTWISE;
+            me_kernel *k = NULL; me_error err = {0};
+            assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+            if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
+                !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
+#endif
+            for (int mm = 0; mm < 3; mm++) {
+                uint8_t oj[45], orf[45];
+                memset(oj, 0xCC, sizeof(oj)); memset(orf, 0xCC, sizeof(orf));
+                me_buffer bufs[2] = {{abuf, n * es}, {bbuf, n * es}};
+                me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
+                if (mm == 1) { blk.valid_mask = mask_with_qnan; blk.valid_mask_capacity = n; }
+                else if (mm == 2) { blk.valid_mask = mask_no_snan; blk.valid_mask_capacity = n; }
+                me_fp_status fj = {0}, fr = {0};
+                me_run_options rj = ME_RUN_OPTIONS_INITIALIZER, rr = ME_RUN_OPTIONS_INITIALIZER;
+                rj.fp_status = &fj; rr.fp_status = &fr; rr.execution = ME_RUN_INTERPRET;
+                assert(me_eval_block(k, bufs, 2, (me_mut_buffer){oj, n}, &blk, &rj, &err) == ME_SUCCESS);
+                assert(me_eval_block(k, bufs, 2, (me_mut_buffer){orf, n}, &blk, &rr, &err) == ME_SUCCESS);
+                for (size_t i = 0; i < n; i++) {
+                    if (mm == 0 || (mm == 1 ? mask_with_qnan[i] : mask_no_snan[i])) {
+                        if (oj[i] != orf[i]) {
+                            fprintf(stderr, "CMP MISMATCH f64=%d op=%s mm=%d i=%zu jit=%u ref=%u\n",
+                                    f64, ops[oi], mm, i, oj[i], orf[i]);
+                            exit(1);
+                        }
+                    }
+                }
+                for (size_t i = n; i < sizeof(oj); i++) assert(oj[i] == 0xCC);
+                if (fj.flags != fr.flags) {
+                    fprintf(stderr, "CMP FP FLAGS MISMATCH f64=%d op=%s mm=%d jit=0x%x ref=0x%x\n",
+                            f64, ops[oi], mm, fj.flags, fr.flags);
+                    exit(1);
+                }
+            }
+            me_kernel_free(k);
+        }
+    }
+}
+
+static void check_integer_ops(void) {
+    const me_dtype dtypes[] = {
+        ME_INT8, ME_UINT8, ME_INT16, ME_UINT16, ME_INT32, ME_UINT32, ME_INT64, ME_UINT64
+    };
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_REQUIRE_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
+    const size_t lengths[] = {0, 1, 3, 7, 15, 16, 17, 31, 32, 33, 65};
+    for (size_t di = 0; di < sizeof(dtypes) / sizeof(dtypes[0]); di++) {
+        me_dtype dt = dtypes[di];
+        bool has_mul = (dt == ME_INT16 || dt == ME_UINT16 || dt == ME_INT32 || dt == ME_UINT32);
+        const char *src = has_mul ?
+            "def k(a, b):\n    t = -a + b\n    return t * (a - b)\n" :
+            "def k(a, b):\n    t = -a + b\n    return t + (a - b)\n";
+        me_input_spec ins[2] = {{"a", dt, 0}, {"b", dt, 0}};
+        me_signature sig = ME_SIGNATURE_INITIALIZER;
+        sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = dt; sig.cardinality = ME_ELEMENTWISE;
+        me_kernel *k = NULL; me_error err = {0};
+        assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
+            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
+#endif
+        size_t es = (dt == ME_INT8 || dt == ME_UINT8) ? 1 :
+                    (dt == ME_INT16 || dt == ME_UINT16) ? 2 :
+                    (dt == ME_INT32 || dt == ME_UINT32) ? 4 : 8;
+        for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); li++) {
+            size_t n = lengths[li];
+            uint8_t a[65 * 8], b[65 * 8], oj[73 * 8], orf[73 * 8], mask[65];
+            for (size_t i = 0; i < n * es; i++) {
+                a[i] = (uint8_t)((i * 37 + 123) & 0xFF);
+                b[i] = (uint8_t)((i * 73 + 211) & 0xFF);
+            }
+            for (size_t i = 0; i < n; i++) mask[i] = (uint8_t)(i % 3 != 0);
+            for (int mm = 0; mm < 2; mm++) {
+                memset(oj, 0xA5, sizeof(oj)); memset(orf, 0xA5, sizeof(orf));
+                me_buffer bufs[2] = {{a, n * es}, {b, n * es}};
+                me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
+                if (mm) { blk.valid_mask = mask; blk.valid_mask_capacity = n; }
+                me_run_options rj = ME_RUN_OPTIONS_INITIALIZER, rr = ME_RUN_OPTIONS_INITIALIZER;
+                rr.execution = ME_RUN_INTERPRET;
+                assert(me_eval_block(k, bufs, 2, (me_mut_buffer){oj, n * es}, &blk, &rj, &err) == ME_SUCCESS);
+                assert(me_eval_block(k, bufs, 2, (me_mut_buffer){orf, n * es}, &blk, &rr, &err) == ME_SUCCESS);
+                for (size_t i = 0; i < n; i++) {
+                    if (!mm || mask[i]) {
+                        if (memcmp(oj + i * es, orf + i * es, es) != 0) {
+                            fprintf(stderr, "INT MISMATCH dt=%d n=%zu mm=%d i=%zu\n", (int)dt, n, mm, i);
+                            exit(1);
+                        }
+                    }
+                }
+                for (size_t i = n * es; i < sizeof(oj); i++) assert(oj[i] == 0xA5);
+            }
+        }
+        me_kernel_free(k);
+    }
+}
+
 int main(void) {
     const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025};
     const char *ab[] = {"a", "b"};
@@ -478,6 +660,9 @@ int main(void) {
             check_f32("literal_neg0",
                       "def k(a, b):\n    return a * (-0.0) + (b - 1.5)\n",
                       2, ab, 0, NULL, NULL, m, true, n);
+            check_f32("explicit_cast_lit",
+                      "def k(a, b):\n    return a * float32(-0.0) + (b - float32(1.5))\n",
+                      2, ab, 0, NULL, NULL, m, true, n);
         }
     }
 
@@ -503,6 +688,9 @@ int main(void) {
         }
     }
     check_fallbacks();
+    check_uniform_conversion();
+    check_float_compares();
+    check_integer_ops();
     check_multithreaded();
     printf("test_dsl_menudet_neon: ALL PASSED\n");
     return 0;

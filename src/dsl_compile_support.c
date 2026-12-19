@@ -279,7 +279,7 @@ void dsl_compiled_program_free(me_dsl_compiled_program *program) {
     if (!program) {
         return;
     }
-    dsl_menudet_neon_free(program);
+    dsl_menudet_simd_free(program);
 #if ME_USE_LIBTCC_FALLBACK
     if (program->jit_tcc_state) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__EMSCRIPTEN__)
