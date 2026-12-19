@@ -466,6 +466,39 @@ static void captures_and_ramp(void) {
     kernel = prepare("0.2", "def k(x, gain: float64):\n    return x * gain\n", &sig);
     assert(describe(kernel).output_dtype == ME_FLOAT64);
     me_kernel_free(kernel);
+
+    input.dtype = ME_COMPLEX64;
+    float z[] = {3, -4}, result[2];
+    me_buffer in = {z, sizeof(z)};
+    me_mut_buffer dest = {result, sizeof(result)};
+    me_block one = ME_BLOCK_INITIALIZER;
+    one.nitems = 1;
+    kernel = prepare("0.2", "def k(x, gain):\n    return x * gain\n", &sig);
+    assert(describe(kernel).output_dtype == ME_COMPLEX64);
+    assert(me_eval_block(kernel, &in, 1, dest, &one, NULL, NULL) == ME_SUCCESS);
+    assert(result[0] == 6 && result[1] == -8);
+    me_kernel_free(kernel);
+    kernel = prepare(NULL, "gain * x / 2.0", &sig);
+    assert(describe(kernel).output_dtype == ME_COMPLEX64);
+    assert(me_eval_block(kernel, &in, 1, dest, &one, NULL, NULL) == ME_SUCCESS);
+    assert(result[0] == 3 && result[1] == -4);
+    me_kernel_free(kernel);
+    input.dtype = ME_COMPLEX128;
+    kernel = prepare(NULL, "gain * x", &sig);
+    assert(describe(kernel).output_dtype == ME_COMPLEX128);
+    me_kernel_free(kernel);
+
+    input.dtype = ME_FLOAT32;
+    double bias[] = {0.5, 1.25};
+    me_capture offset = {{"bias", ME_COMPLEX128, 0}, bias, ME_CAPTURE_WEAK};
+    sig.captures = &offset;
+    kernel = prepare(NULL, "x + bias", &sig);
+    assert(describe(kernel).output_dtype == ME_COMPLEX64);
+    assert(me_eval_block(kernel, &in, 1, dest, &one, NULL, NULL) == ME_SUCCESS);
+    assert(result[0] == 3.5f && result[1] == 1.25f);
+    me_kernel_free(kernel);
+
+    sig.captures = &capture;
     capture.category = ME_CAPTURE_TYPED;
     kernel = prepare("0.1", "def k(x, gain):\n    return x * gain\n", &sig);
     assert(describe(kernel).output_dtype == ME_FLOAT64);

@@ -631,7 +631,12 @@ static bool p_type(me_expr **slot, char *reason, size_t cap, int depth) {
     me_dtype common = dsl_numpy_numeric_promote(a->dtype, b->dtype);
     if (weak_a != weak_b) {
         const me_expr *weak = weak_a ? a : b, *strong = weak_a ? b : a;
-        if (weak->flags & ME_EXPR_FLAG_WEAK_SCALAR) {
+        /* A weak scalar can add a complex component without widening a float32 lane. */
+        if (p_complex(strong->dtype)) {
+            common = strong->dtype;
+        } else if (p_complex(weak->dtype)) {
+            common = strong->dtype == ME_FLOAT32 ? ME_COMPLEX64 : ME_COMPLEX128;
+        } else if (weak->flags & ME_EXPR_FLAG_WEAK_SCALAR) {
             common = p_float(weak->dtype) && !p_float(strong->dtype) ? ME_FLOAT64 :
                      strong->dtype == ME_BOOL && weak->dtype != ME_BOOL ? weak->dtype : strong->dtype;
         }
@@ -676,8 +681,8 @@ static bool p_type(me_expr **slot, char *reason, size_t cap, int depth) {
         if (!strcmp(op, "//") || !strcmp(op, "%") || !strcmp(op, "**")) common = ME_INT8;
     }
     if (!strcmp(op, "/")) {
-        if (p_complex(common)) common = dsl_menudet_division_dtype(a->dtype, b->dtype);
-        else common = p_float(common) ? common : ME_FLOAT64;
+        if (!p_complex(common)) common = p_float(common) ? common : ME_FLOAT64;
+        else if (weak_a == weak_b) common = dsl_menudet_division_dtype(a->dtype, b->dtype);
     }
     if (common == ME_AUTO) return p_fail(reason, cap, "unsupported implicit numeric promotion; use an explicit cast");
     n->input_dtype = common;

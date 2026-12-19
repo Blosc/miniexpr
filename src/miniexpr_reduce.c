@@ -354,6 +354,7 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
         } \
     } \
 } while (0)
+/* Evaluate every tail lane for signaling NaNs even after any/all is decided. */
 #define TRUTH_FLOAT_SPAN(TYPE) do { \
     size_t i = 0; \
     if (all) { \
@@ -367,12 +368,6 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
         } \
         result = result && ((acc[0] & acc[1] & acc[2] & acc[3] & \
                              acc[4] & acc[5] & acc[6] & acc[7]) != 0); \
-        for (; i < count; i++) { \
-            TYPE value; \
-            memcpy(&value, data + i * sizeof(value), sizeof(value)); \
-            bool lane = value != (TYPE)0; \
-            result = result && lane; \
-        } \
     } else { \
         uint8_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0}; \
         for (; i + 8 <= count; i += 8) { \
@@ -384,12 +379,12 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
         } \
         result = result || ((acc[0] | acc[1] | acc[2] | acc[3] | \
                              acc[4] | acc[5] | acc[6] | acc[7]) != 0); \
-        for (; i < count; i++) { \
-            TYPE value; \
-            memcpy(&value, data + i * sizeof(value), sizeof(value)); \
-            bool lane = value != (TYPE)0; \
-            result = result || lane; \
-        } \
+    } \
+    for (; i < count; i++) { \
+        TYPE value; \
+        memcpy(&value, data + i * sizeof(value), sizeof(value)); \
+        volatile bool lane = value != (TYPE)0; \
+        result = all ? result && lane : result || lane; \
     } \
 } while (0)
     switch (source) {
@@ -416,6 +411,10 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
 static bool extrema_float_scalar(me_dtype dtype, const unsigned char *data,
                                  size_t count, uint64_t initial, bool initialized,
                                  bool minimum, uint64_t *out) {
+#if defined(__clang__) && !defined(__EMSCRIPTEN__)
+    /* A speculative float conversion of a double seed can raise FE_INVALID. */
+#pragma STDC FENV_ACCESS ON
+#endif
     double best = 0;
     if (initialized) {
         if (dtype == ME_FLOAT32) {

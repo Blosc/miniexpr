@@ -128,6 +128,13 @@ static void test_simd_spans(void) {
     uint64_t out = 0;
     double dval = 0.0;
     float fval = 0.0f;
+#ifdef FE_INVALID
+    /* A finite double whose low word is a signaling NaN when read as float. */
+    uint64_t seed = UINT64_C(0x3ff000007f800001);
+    feclearexcept(FE_ALL_EXCEPT);
+    assert(me_extrema_span(ME_FLOAT64, d, 1, seed, true, false, &out));
+    assert(out == seed && !fetestexcept(FE_INVALID));
+#endif
     assert(me_extrema_span(ME_FLOAT64, d, 37, 0, false, true, &out));
     memcpy(&dval, &out, 8);
     assert(dval == -18.0 * 1.25);
