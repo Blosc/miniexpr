@@ -3695,6 +3695,407 @@ bool dsl_menudet_match_expr_dag(pj_arith_dag *dag, const me_dsl_compiled_program
     return true;
 }
 
+static int pj_loop_add_node(pj_loop_plan *plan, const pj_loop_node *node) {
+    if (plan->n_nodes >= ME_PJ_LOOP_MAX_NODES) return -1;
+    int idx = plan->n_nodes++;
+    plan->nodes[idx] = *node;
+    return idx;
+}
+
+static int pj_loop_get_input(pj_loop_plan *plan, int var_index, bool is_uniform) {
+    for (int i = 0; i < plan->n_inputs; i++) {
+        if (plan->input_vars[i] == var_index) return i;
+    }
+    if (plan->n_inputs >= ME_PJ_LOOP_MAX_INPUTS) return -1;
+    int idx = plan->n_inputs++;
+    plan->input_vars[idx] = var_index;
+    plan->input_uniform[idx] = is_uniform;
+    return idx;
+}
+
+static int pj_loop_get_local(pj_loop_plan *plan, int *var_to_local, int var_index) {
+    if (var_index < 0 || var_index >= ME_MAX_VARS) return -1;
+    if (var_to_local[var_index] >= 0) return var_to_local[var_index];
+    if (plan->n_locals >= ME_PJ_LOOP_MAX_LOCALS) return -1;
+    int idx = plan->n_locals++;
+    var_to_local[var_index] = idx;
+    return idx;
+}
+
+static bool pj_loop_lit_bits(const me_expr *n, me_dtype dt, uint64_t *out_bits) {
+    if (!n) return false;
+    if (IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1 && n->dtype == dt) {
+        return pj_loop_lit_bits((const me_expr *)n->parameters[0], dt, out_bits);
+    }
+    if (TYPE_MASK(n->type) != ME_CONSTANT) return false;
+    if (n->flags & ME_EXPR_FLAG_INTEGER_LITERAL) {
+        uint64_t max_exact = (dt == ME_FLOAT32) ? (UINT64_C(1) << 24) : (UINT64_C(1) << 53);
+        if (!pj_integer(n->dtype) || n->integer_magnitude > max_exact) return false;
+        bool neg = (n->flags & ME_EXPR_FLAG_NEGATIVE_LITERAL) != 0;
+        if (dt == ME_FLOAT32) {
+            float fv = neg ? -(float)n->integer_magnitude : (float)n->integer_magnitude;
+            uint32_t u = 0; memcpy(&u, &fv, 4); *out_bits = u;
+        } else {
+            double dv = neg ? -(double)n->integer_magnitude : (double)n->integer_magnitude;
+            memcpy(out_bits, &dv, 8);
+        }
+        return true;
+    }
+    if (n->dtype == ME_FLOAT32 && isfinite(n->literal_f32)) {
+        if (dt == ME_FLOAT32) {
+            uint32_t u = 0; memcpy(&u, &n->literal_f32, 4); *out_bits = u; return true;
+        }
+        double dv = (double)n->literal_f32;
+        memcpy(out_bits, &dv, 8); return true;
+    }
+    if (n->dtype == ME_FLOAT64 && isfinite(n->value)) {
+        if (dt == ME_FLOAT64) {
+            memcpy(out_bits, &n->value, 8); return true;
+        }
+        float fv = (float)n->value;
+        if (isfinite(fv) && (double)fv == n->value) {
+            uint32_t u = 0; memcpy(&u, &fv, 4); *out_bits = u; return true;
+        }
+    }
+    return false;
+}
+
+static bool pj_loop_is_iter_expr(const me_expr *n, int loop_var_idx, me_dtype dt) {
+    if (!n) return false;
+    if (TYPE_MASK(n->type) == ME_VARIABLE && is_synthetic_address(n->bound)) {
+        int vi = (int)((const char *)n->bound - synthetic_var_addresses);
+        return vi == loop_var_idx;
+    }
+    if (IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1 && n->dtype == dt) {
+        return pj_loop_is_iter_expr((const me_expr *)n->parameters[0], loop_var_idx, dt);
+    }
+    return false;
+}
+
+static bool pj_loop_is_pos_zero_lit(const me_expr *n, me_dtype dt) {
+    uint64_t bits = 0;
+    if (!pj_loop_lit_bits(n, dt, &bits)) return false;
+    return bits == 0;
+}
+
+static int pj_loop_match_expr(pj_loop_plan *plan, const me_dsl_compiled_program *p,
+                              const me_expr *n, int loop_var_idx,
+                              const int *var_to_local, const bool *local_defined,
+                              bool mark_input_body, int depth) {
+    if (!n || depth > 32) return -1;
+    me_dtype dt = plan->dtype;
+    uint64_t lbits = 0;
+    if (pj_loop_lit_bits(n, dt, &lbits)) {
+        pj_loop_node nd = {0};
+        nd.kind = PJ_LOOP_NODE_LITERAL;
+        nd.left = nd.right = -1;
+        nd.lit_bits = lbits;
+        return pj_loop_add_node(plan, &nd);
+    }
+    if (pj_loop_is_iter_expr(n, loop_var_idx, dt)) {
+        plan->uses_iter = true;
+        pj_loop_node nd = {0};
+        nd.kind = PJ_LOOP_NODE_ITER;
+        nd.left = nd.right = -1;
+        return pj_loop_add_node(plan, &nd);
+    }
+    if (TYPE_MASK(n->type) == ME_VARIABLE && is_synthetic_address(n->bound)) {
+        if (n->dtype != dt) return -1;
+        int vi = (int)((const char *)n->bound - synthetic_var_addresses);
+        if (vi < 0 || vi >= p->vars.count) return -1;
+        if (vi < p->n_inputs) {
+            bool is_uni = p->vars.uniform[vi] || ((n->flags & ME_EXPR_FLAG_UNIFORM_INPUT) != 0);
+            int in_idx = pj_loop_get_input(plan, vi, is_uni);
+            if (in_idx < 0) return -1;
+            if (mark_input_body) plan->input_used_in_body |= (uint8_t)(1U << in_idx);
+            pj_loop_node nd = {0};
+            nd.kind = PJ_LOOP_NODE_VAR;
+            nd.left = nd.right = -1;
+            nd.idx = in_idx;
+            nd.is_uniform = is_uni;
+            return pj_loop_add_node(plan, &nd);
+        }
+        int li = var_to_local[vi];
+        if (li < 0 || !local_defined[li]) return -1;
+        pj_loop_node nd = {0};
+        nd.kind = PJ_LOOP_NODE_LOCAL;
+        nd.left = nd.right = -1;
+        nd.idx = li;
+        return pj_loop_add_node(plan, &nd);
+    }
+    if (IS_FUNCTION(n->type) && !n->function && ARITY(n->type) == 1 && n->dtype == dt) {
+        return pj_loop_match_expr(plan, p, (const me_expr *)n->parameters[0],
+                                  loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+    }
+    if (is_comparison_node(n) && n->dtype == ME_BOOL && ARITY(n->type) == 2) {
+        const me_expr *a = (const me_expr *)n->parameters[0];
+        const me_expr *b = (const me_expr *)n->parameters[1];
+        if (!a || !b || a->dtype != dt || b->dtype != dt) return -1;
+        int ck = (int)comparison_kind(n->function);
+        if (ck < 0) return -1;
+        int l = pj_loop_match_expr(plan, p, a, loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+        int r = pj_loop_match_expr(plan, p, b, loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+        if (l < 0 || r < 0) return -1;
+        pj_loop_node nd = {0};
+        nd.kind = PJ_LOOP_NODE_COMPARE;
+        nd.op = ck; nd.left = l; nd.right = r;
+        return pj_loop_add_node(plan, &nd);
+    }
+    const char *op = me_menudet_operator(n);
+    if (op && n->dtype == dt) {
+        if (!strcmp(op, "-") && ARITY(n->type) == 1) {
+            int l = pj_loop_match_expr(plan, p, (const me_expr *)n->parameters[0],
+                                       loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+            if (l < 0) return -1;
+            pj_loop_node nd = {0};
+            nd.kind = PJ_LOOP_NODE_UNARY; nd.op = 0; nd.left = l; nd.right = -1;
+            return pj_loop_add_node(plan, &nd);
+        }
+        int bop = !strcmp(op, "+") ? 0 : !strcmp(op, "-") ? 1 :
+                  !strcmp(op, "*") ? 2 : !strcmp(op, "/") ? 3 : -1;
+        if (bop >= 0 && ARITY(n->type) == 2) {
+            const me_expr *a = (const me_expr *)n->parameters[0];
+            const me_expr *b = (const me_expr *)n->parameters[1];
+            /* Match `i + 0.0` / `0.0 + i` as PJ_LOOP_NODE_ITER (exact FP cast idiom). */
+            if (bop == 0 && ((pj_loop_is_iter_expr(a, loop_var_idx, dt) && pj_loop_is_pos_zero_lit(b, dt)) ||
+                             (pj_loop_is_iter_expr(b, loop_var_idx, dt) && pj_loop_is_pos_zero_lit(a, dt)))) {
+                plan->uses_iter = true;
+                pj_loop_node nd = {0};
+                nd.kind = PJ_LOOP_NODE_ITER; nd.left = nd.right = -1;
+                return pj_loop_add_node(plan, &nd);
+            }
+            int l = pj_loop_match_expr(plan, p, a, loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+            int r = pj_loop_match_expr(plan, p, b, loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+            if (l < 0 || r < 0) return -1;
+            pj_loop_node nd = {0};
+            nd.kind = PJ_LOOP_NODE_BINARY; nd.op = bop; nd.left = l; nd.right = r;
+            return pj_loop_add_node(plan, &nd);
+        }
+    }
+    const char *fname = me_menudet_math_name(n);
+    if (fname && n->dtype == dt && ARITY(n->type) == 1) {
+        int uop = (!strcmp(fname, "fabs") || !strcmp(fname, "floating_abs")) ? 1 :
+                  !strcmp(fname, "sqrt") ? 2 : -1;
+        if (uop >= 0) {
+            int l = pj_loop_match_expr(plan, p, (const me_expr *)n->parameters[0],
+                                       loop_var_idx, var_to_local, local_defined, mark_input_body, depth + 1);
+            if (l < 0) return -1;
+            pj_loop_node nd = {0};
+            nd.kind = PJ_LOOP_NODE_UNARY; nd.op = uop; nd.left = l; nd.right = -1;
+            return pj_loop_add_node(plan, &nd);
+        }
+    }
+    return -1;
+}
+
+static bool pj_loop_node_zp(const pj_loop_plan *plan, int idx, const bool *zp_local,
+                            const bool *finite_local, bool allow_finite, bool *out_is_finite) {
+    if (idx < 0 || idx >= plan->n_nodes) return false;
+    const pj_loop_node *n = &plan->nodes[idx];
+    if (out_is_finite) *out_is_finite = false;
+    switch (n->kind) {
+        case PJ_LOOP_NODE_VAR:
+            return (plan->input_used_in_body & (1U << n->idx)) != 0;
+        case PJ_LOOP_NODE_LITERAL:
+            if (out_is_finite) *out_is_finite = true;
+            return allow_finite;
+        case PJ_LOOP_NODE_LOCAL:
+            if (zp_local[n->idx]) return true;
+            if (finite_local[n->idx]) {
+                if (out_is_finite) *out_is_finite = true;
+                return allow_finite;
+            }
+            return false;
+        case PJ_LOOP_NODE_ITER:
+            return allow_finite;
+        case PJ_LOOP_NODE_UNARY:
+            if (n->op == 2) return false; /* sqrt: reject from SIMD loop */
+            return pj_loop_node_zp(plan, n->left, zp_local, finite_local, allow_finite, out_is_finite);
+        case PJ_LOOP_NODE_BINARY: {
+            if (n->op == 3) return false; /* div: reject from SIMD loop */
+            bool lf = false, rf = false;
+            bool lz = pj_loop_node_zp(plan, n->left, zp_local, finite_local, true, &lf);
+            bool rz = pj_loop_node_zp(plan, n->right, zp_local, finite_local, true, &rf);
+            if (!lz || !rz) return false;
+            if (n->op == 2) {
+                bool l_pure_zp = pj_loop_node_zp(plan, n->left, zp_local, finite_local, false, NULL);
+                bool r_pure_zp = pj_loop_node_zp(plan, n->right, zp_local, finite_local, false, NULL);
+                if (l_pure_zp || r_pure_zp) return true;
+                if (out_is_finite) *out_is_finite = (lf && rf);
+                return allow_finite && lf && rf;
+            }
+            bool l_pure_zp = pj_loop_node_zp(plan, n->left, zp_local, finite_local, false, NULL);
+            bool r_pure_zp = pj_loop_node_zp(plan, n->right, zp_local, finite_local, false, NULL);
+            if (l_pure_zp && r_pure_zp) return true;
+            if (out_is_finite) *out_is_finite = (lf && rf);
+            return allow_finite && lf && rf;
+        }
+        default:
+            return false;
+    }
+}
+
+static bool pj_match_loop_plan(pj_loop_plan *plan, const me_dsl_compiled_program *p) {
+    if (!plan || !p || !dsl_menudet_simd_env_enabled("ME_DSL_JIT_LOOP_FUSED")) return false;
+    if (p->output_dtype != ME_FLOAT32 && p->output_dtype != ME_FLOAT64) return false;
+    if (p->block.nstmts < 2 || p->n_inputs > ME_PJ_LOOP_MAX_INPUTS) return false;
+
+    memset(plan, 0, sizeof(*plan));
+    plan->dtype = p->output_dtype;
+    plan->break_cond = -1;
+    plan->ret_node = -1;
+
+    int for_pos = -1;
+    for (int i = 0; i < p->block.nstmts - 1; i++) {
+        me_dsl_stmt_kind k = p->block.stmts[i]->kind;
+        if (k == ME_DSL_STMT_FOR) {
+            if (for_pos >= 0) return false;
+            for_pos = i;
+        } else if (k != ME_DSL_STMT_ASSIGN) {
+            return false;
+        }
+    }
+    if (for_pos < 0 || for_pos != p->block.nstmts - 2) return false;
+    const me_dsl_compiled_stmt *ret_st = p->block.stmts[p->block.nstmts - 1];
+    if (ret_st->kind != ME_DSL_STMT_RETURN || !ret_st->as.return_stmt.expr.expr) return false;
+    const me_dsl_compiled_stmt *fst = p->block.stmts[for_pos];
+
+    int loop_slot = fst->as.for_loop.loop_var_slot;
+    if (loop_slot < 0 || loop_slot >= p->n_locals) return false;
+    int loop_var_idx = p->local_var_indices[loop_slot];
+    const me_expr *bn[3] = {fst->as.for_loop.start.expr,
+                            fst->as.for_loop.stop.expr,
+                            fst->as.for_loop.step.expr};
+    uint64_t ub[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        if (!bn[k] || !pj_integral(bn[k]->dtype) || pj_unsigned(bn[k]->dtype)) return false;
+        if (!pj_literal_integer_bits(bn[k], ME_INT64, &ub[k])) return false;
+    }
+    plan->start = (int64_t)ub[0];
+    plan->stop = (int64_t)ub[1];
+    plan->step = (int64_t)ub[2];
+    if (plan->step == 0) return false;
+    if (plan->step > 0 ? plan->start >= plan->stop : plan->start <= plan->stop) return false;
+
+    int var_to_local[ME_MAX_VARS];
+    for (int i = 0; i < ME_MAX_VARS; i++) var_to_local[i] = -1;
+    bool local_defined[ME_PJ_LOOP_MAX_LOCALS] = {0};
+
+    /* Init assignments before loop. */
+    for (int i = 0; i < for_pos; i++) {
+        if (plan->n_init >= ME_PJ_LOOP_MAX_ASSIGNS) return false;
+        const me_dsl_compiled_stmt *st = p->block.stmts[i];
+        int slot = st->as.assign.local_slot;
+        if (slot < 0 || slot >= p->n_locals || st->as.assign.active_only) return false;
+        int vi = p->local_var_indices[slot];
+        int en = pj_loop_match_expr(plan, p, st->as.assign.value.expr, loop_var_idx,
+                                    var_to_local, local_defined, false, 0);
+        if (en < 0) return false;
+        int li = pj_loop_get_local(plan, var_to_local, vi);
+        if (li < 0) return false;
+        local_defined[li] = true;
+        plan->init[plan->n_init++] = (pj_loop_assign){li, en};
+    }
+
+    /* For loop body: optional single `if cond: [assigns]; break`, then assigns. */
+    const me_dsl_compiled_block *body = &fst->as.for_loop.body;
+    bool seen_if = false;
+    for (int i = 0; i < body->nstmts; i++) {
+        const me_dsl_compiled_stmt *st = body->stmts[i];
+        if (st->kind == ME_DSL_STMT_IF) {
+            if (seen_if || i != 0 || st->as.if_stmt.n_elifs != 0 || st->as.if_stmt.has_else) return false;
+            const me_dsl_compiled_block *tb = &st->as.if_stmt.then_block;
+            if (tb->nstmts < 1 || tb->stmts[tb->nstmts - 1]->kind != ME_DSL_STMT_BREAK) return false;
+            if (tb->stmts[tb->nstmts - 1]->as.flow.cond.expr != NULL) return false;
+            int cn = pj_loop_match_expr(plan, p, st->as.if_stmt.cond.expr, loop_var_idx,
+                                        var_to_local, local_defined, true, 0);
+            if (cn < 0 || plan->nodes[cn].kind != PJ_LOOP_NODE_COMPARE) return false;
+            plan->has_break = true;
+            plan->break_cond = cn;
+            for (int j = 0; j < tb->nstmts - 1; j++) {
+                if (plan->n_break_assign >= ME_PJ_LOOP_MAX_ASSIGNS) return false;
+                const me_dsl_compiled_stmt *bs = tb->stmts[j];
+                if (bs->kind != ME_DSL_STMT_ASSIGN || bs->as.assign.active_only) return false;
+                int slot = bs->as.assign.local_slot;
+                if (slot < 0 || slot >= p->n_locals) return false;
+                int vi = p->local_var_indices[slot];
+                int en = pj_loop_match_expr(plan, p, bs->as.assign.value.expr, loop_var_idx,
+                                            var_to_local, local_defined, true, 0);
+                if (en < 0) return false;
+                int li = pj_loop_get_local(plan, var_to_local, vi);
+                if (li < 0) return false;
+                local_defined[li] = true;
+                plan->local_written_in_break |= (uint8_t)(1U << li);
+                plan->break_assign[plan->n_break_assign++] = (pj_loop_assign){li, en};
+            }
+            seen_if = true;
+        } else if (st->kind == ME_DSL_STMT_ASSIGN && !st->as.assign.active_only) {
+            if (plan->n_body >= ME_PJ_LOOP_MAX_ASSIGNS) return false;
+            int slot = st->as.assign.local_slot;
+            if (slot < 0 || slot >= p->n_locals) return false;
+            int vi = p->local_var_indices[slot];
+            int en = pj_loop_match_expr(plan, p, st->as.assign.value.expr, loop_var_idx,
+                                        var_to_local, local_defined, true, 0);
+            if (en < 0) return false;
+            int li = pj_loop_get_local(plan, var_to_local, vi);
+            if (li < 0) return false;
+            local_defined[li] = true;
+            plan->local_written_in_body |= (uint8_t)(1U << li);
+            plan->body[plan->n_body++] = (pj_loop_assign){li, en};
+        } else {
+            return false;
+        }
+    }
+
+    int rn = pj_loop_match_expr(plan, p, ret_st->as.return_stmt.expr.expr, loop_var_idx,
+                                var_to_local, local_defined, false, 0);
+    if (rn < 0) return false;
+    plan->ret_node = rn;
+
+    /* Determine whether active-lane SIMD vectorization is guaranteed zero-flag-safe. */
+    bool vec_ok = true;
+    int64_t max_exact = (plan->dtype == ME_FLOAT32) ? (1LL << 24) : (1LL << 53);
+    if (plan->uses_iter) {
+        if (plan->start < -max_exact || plan->start > max_exact ||
+            plan->stop < -max_exact || plan->stop > max_exact) {
+            vec_ok = false;
+        }
+    }
+    bool zp_local[ME_PJ_LOOP_MAX_LOCALS] = {0};
+    bool finite_local[ME_PJ_LOOP_MAX_LOCALS] = {0};
+    for (int i = 0; i < plan->n_init; i++) {
+        int li = plan->init[i].local_idx;
+        if (plan->nodes[plan->init[i].expr_node].kind == PJ_LOOP_NODE_LITERAL) {
+            finite_local[li] = true;
+        }
+    }
+    for (int i = 0; i < plan->n_locals; i++) {
+        if (plan->local_written_in_body & (1U << i)) {
+            zp_local[i] = true;
+            finite_local[i] = false;
+        }
+    }
+    if (vec_ok && plan->has_break) {
+        const pj_loop_node *cn = &plan->nodes[plan->break_cond];
+        if (!pj_loop_node_zp(plan, cn->left, zp_local, finite_local, true, NULL) ||
+            !pj_loop_node_zp(plan, cn->right, zp_local, finite_local, true, NULL)) {
+            vec_ok = false;
+        }
+        for (int i = 0; i < plan->n_break_assign && vec_ok; i++) {
+            if (!pj_loop_node_zp(plan, plan->break_assign[i].expr_node, zp_local, finite_local, true, NULL)) {
+                vec_ok = false;
+            }
+        }
+    }
+    for (int i = 0; i < plan->n_body && vec_ok; i++) {
+        if (!pj_loop_node_zp(plan, plan->body[i].expr_node, zp_local, finite_local, false, NULL)) {
+            vec_ok = false;
+        }
+    }
+    plan->vectorizable = vec_ok;
+    return true;
+}
+
 bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
 #ifndef __EMSCRIPTEN__
     if (!p || p->jit_simd_fn || p->jit_fused_plan ||
@@ -3717,7 +4118,14 @@ bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
         if (dsl_menudet_try_prepare_math_fuse(p)) {
             return true;
         }
+        pj_loop_plan lplan;
+        if (pj_match_loop_plan(&lplan, p) && dsl_menudet_try_emit_loop_simd(p, &lplan)) {
+            return true;
+        }
         return false;
+    }
+    if (dsl_menudet_try_prepare_reduce_fuse(p)) {
+        return true;
     }
     return false;
 #else

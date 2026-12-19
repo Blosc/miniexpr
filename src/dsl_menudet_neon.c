@@ -1283,6 +1283,536 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     return true;
 }
 
+static inline uint32_t enc_bic_vec(int vd, int vn, int vm) {
+    return 0x4E601C00U | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_fcmgt_vec(int vd, int vn, int vm, int is_f64) {
+    return 0x6EA0E400U | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_fcmge_vec(int vd, int vn, int vm, int is_f64) {
+    return 0x6E20E400U | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_fmov_x_d(int xd, int vn) {
+    return 0x9E660000U | ((uint32_t)vn << 5) | (uint32_t)xd;
+}
+static inline uint32_t enc_umov_x_d1(int xd, int vn) {
+    return 0x4E183C00U | ((uint32_t)vn << 5) | (uint32_t)xd;
+}
+static inline uint32_t enc_orr_x(int xd, int xn, int xm) {
+    return 0xAA000000U | ((uint32_t)xm << 16) | ((uint32_t)xn << 5) | (uint32_t)xd;
+}
+static inline uint32_t enc_cbz_x(int rt, int off) {
+    return 0xB4000000U | (((uint32_t)off & 0x7FFFFU) << 5) | (uint32_t)rt;
+}
+static inline uint32_t enc_scvtf_from_x(int vd, int xn, int is_f64) {
+    return 0x9E220000U | ((uint32_t)is_f64 << 22) | ((uint32_t)xn << 5) | (uint32_t)vd;
+}
+static inline uint32_t enc_add_x_reg(int rd, int rn, int rm) {
+    return 0x8B000000U | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd;
+}
+static inline uint32_t enc_movi_allones(int vd) {
+    return 0x6F07E7E0U | (uint32_t)vd; /* movi v.2d, #0xffffffffffffffff */
+}
+
+static void neon_loop_emit_mov_i64(a64_buf *b, int xd, int64_t val) {
+    uint64_t u = (uint64_t)val;
+    emit(b, 0xD2800000U | (((uint32_t)(u & 0xFFFFU)) << 5) | (uint32_t)xd);
+    for (int hw = 1; hw < 4; hw++) {
+        uint16_t part = (uint16_t)((u >> (hw * 16)) & 0xFFFFU);
+        if (part != 0) emit(b, 0xF2800000U | ((uint32_t)hw << 21) | ((uint32_t)part << 5) | (uint32_t)xd);
+    }
+}
+
+static void neon_loop_emit_lit(a64_buf *b, int vd, uint64_t bits, int is_f64, bool vec) {
+    if (is_f64) {
+        neon_loop_emit_mov_i64(b, 8, (int64_t)bits);
+        emit(b, enc_fmov_d_x(vd, 8));
+    } else {
+        uint32_t u = (uint32_t)bits;
+        emit(b, enc_movz_w(8, (uint16_t)(u & 0xFFFFU), 0));
+        if (u >> 16) emit(b, enc_movk_w(8, (uint16_t)(u >> 16), 1));
+        emit(b, enc_fmov_s_w(vd, 8));
+    }
+    if (vec) emit(b, enc_dup_vec_lane0(vd, vd, is_f64 ? 3 : 2));
+}
+
+static void neon_loop_test_zero_mask(a64_buf *b, int vmask, int tmp_x1, int tmp_x2) {
+    emit(b, enc_fmov_x_d(tmp_x1, vmask));
+    emit(b, enc_umov_x_d1(tmp_x2, vmask));
+    emit(b, enc_orr_x(tmp_x1, tmp_x1, tmp_x2));
+}
+
+typedef struct {
+    const pj_loop_plan *plan;
+    int is_f64;
+    int sz;
+    int loc_reg[ME_PJ_LOOP_MAX_LOCALS];
+    int in_reg[ME_PJ_LOOP_MAX_INPUTS];
+    int in_masked_reg[ME_PJ_LOOP_MAX_INPUTS];
+    int active_reg;
+    int out_reg;
+    int n_lit_hoist;
+    uint64_t lit_vals[4];
+    int lit_regs[4];
+    int iter_gp;
+    uint32_t tmp_pool_mask;
+} neon_loop_state;
+
+static int nloop_alloc_tmp(neon_loop_state *st) {
+    for (int i = 0; i < NEON_MAX_VREGS; i++) {
+        if (st->tmp_pool_mask & (1U << i)) {
+            st->tmp_pool_mask &= ~(1U << i);
+            return NEON_VREG_POOL[i];
+        }
+    }
+    return -1;
+}
+static void nloop_free_tmp(neon_loop_state *st, int r) {
+    for (int i = 0; i < NEON_MAX_VREGS; i++) {
+        if (NEON_VREG_POOL[i] == r) { st->tmp_pool_mask |= (1U << i); return; }
+    }
+}
+
+static int nloop_eval_expr(a64_buf *b, neon_loop_state *st, int idx, bool vec, bool use_masked_in,
+                           bool *out_is_tmp) {
+    const pj_loop_node *n = &st->plan->nodes[idx];
+    *out_is_tmp = false;
+    if (n->kind == PJ_LOOP_NODE_LOCAL) return st->loc_reg[n->idx];
+    if (n->kind == PJ_LOOP_NODE_VAR) {
+        return (vec && use_masked_in && st->in_masked_reg[n->idx] >= 0) ?
+               st->in_masked_reg[n->idx] : st->in_reg[n->idx];
+    }
+    if (n->kind == PJ_LOOP_NODE_LITERAL) {
+        for (int k = 0; k < st->n_lit_hoist; k++) {
+            if (st->lit_vals[k] == n->lit_bits) return st->lit_regs[k];
+        }
+        int r = nloop_alloc_tmp(st);
+        if (r < 0) return -1;
+        neon_loop_emit_lit(b, r, n->lit_bits, st->is_f64, vec);
+        *out_is_tmp = true;
+        return r;
+    }
+    if (n->kind == PJ_LOOP_NODE_ITER) {
+        int r = nloop_alloc_tmp(st);
+        if (r < 0) return -1;
+        emit(b, enc_scvtf_from_x(r, st->iter_gp, st->is_f64));
+        if (vec) emit(b, enc_dup_vec_lane0(r, r, st->sz));
+        *out_is_tmp = true;
+        return r;
+    }
+    if (n->kind == PJ_LOOP_NODE_UNARY) {
+        bool lt = false;
+        int lr = nloop_eval_expr(b, st, n->left, vec, use_masked_in, &lt);
+        if (lr < 0) return -1;
+        int dst = lt ? lr : nloop_alloc_tmp(st);
+        if (dst < 0) return -1;
+        emit(b, vec ? enc_fp_vec_unary(n->op, dst, lr, st->is_f64) :
+                      enc_fp_scalar_unary(n->op, dst, lr, st->is_f64));
+        *out_is_tmp = true;
+        return dst;
+    }
+    if (n->kind == PJ_LOOP_NODE_BINARY) {
+        bool lt = false, rt = false;
+        int lr = nloop_eval_expr(b, st, n->left, vec, use_masked_in, &lt);
+        int rr = nloop_eval_expr(b, st, n->right, vec, use_masked_in, &rt);
+        if (lr < 0 || rr < 0) return -1;
+        int dst = lt ? lr : rt ? rr : nloop_alloc_tmp(st);
+        if (dst < 0) return -1;
+        emit(b, vec ? enc_fp_vec_bin(n->op, dst, lr, rr, st->is_f64) :
+                      enc_fp_scalar_bin(n->op, dst, lr, rr, st->is_f64));
+        if (lt && dst != lr) nloop_free_tmp(st, lr);
+        if (rt && dst != rr) nloop_free_tmp(st, rr);
+        *out_is_tmp = true;
+        return dst;
+    }
+    if (n->kind == PJ_LOOP_NODE_COMPARE) {
+        me_cmp_kind ck = (me_cmp_kind)n->op;
+        bool lt = false, rt = false;
+        int lr = nloop_eval_expr(b, st, n->left, vec, use_masked_in, &lt);
+        int rr = nloop_eval_expr(b, st, n->right, vec, use_masked_in, &rt);
+        if (lr < 0 || rr < 0) return -1;
+        if (!vec) {
+            emit(b, enc_fcmp_scalar(lr, rr, st->is_f64));
+            if (lt) nloop_free_tmp(st, lr);
+            if (rt) nloop_free_tmp(st, rr);
+            return ck;
+        }
+        int dst = nloop_alloc_tmp(st);
+        if (dst < 0) return -1;
+        if (ck == ME_CMP_EQ || ck == ME_CMP_NE) {
+            emit(b, enc_fcmeq_vec(dst, lr, rr, st->is_f64));
+            if (ck == ME_CMP_NE) emit(b, enc_not_vec(dst, dst));
+        } else {
+            /* Quiet-on-qNaN, signaling-on-sNaN ordered vector float compare:
+             * ord = (a == a) [& (b == b)]; safe = x & ord; raw = fcmgt/ge(safe); res = raw & ord. */
+            int ord = nloop_alloc_tmp(st);
+            int sa = nloop_alloc_tmp(st);
+            if (ord < 0 || sa < 0) return -1;
+            bool r_finite = (st->plan->nodes[n->right].kind == PJ_LOOP_NODE_LITERAL);
+            bool l_finite = (st->plan->nodes[n->left].kind == PJ_LOOP_NODE_LITERAL);
+            if (!l_finite) emit(b, enc_fcmeq_vec(ord, lr, lr, st->is_f64));
+            if (!r_finite) {
+                int ob = l_finite ? ord : nloop_alloc_tmp(st);
+                if (ob < 0) return -1;
+                emit(b, enc_fcmeq_vec(ob, rr, rr, st->is_f64));
+                if (!l_finite) { emit(b, enc_and_vec(ord, ord, ob)); nloop_free_tmp(st, ob); }
+            }
+            if (l_finite && r_finite) {
+                if (ck == ME_CMP_GT) emit(b, enc_fcmgt_vec(dst, lr, rr, st->is_f64));
+                else if (ck == ME_CMP_GE) emit(b, enc_fcmge_vec(dst, lr, rr, st->is_f64));
+                else if (ck == ME_CMP_LT) emit(b, enc_fcmgt_vec(dst, rr, lr, st->is_f64));
+                else emit(b, enc_fcmge_vec(dst, rr, lr, st->is_f64));
+            } else {
+                int sb = r_finite ? rr : nloop_alloc_tmp(st);
+                if (sb < 0) return -1;
+                emit(b, enc_and_vec(sa, lr, ord));
+                if (!r_finite) emit(b, enc_and_vec(sb, rr, ord));
+                if (ck == ME_CMP_GT) emit(b, enc_fcmgt_vec(dst, sa, sb, st->is_f64));
+                else if (ck == ME_CMP_GE) emit(b, enc_fcmge_vec(dst, sa, sb, st->is_f64));
+                else if (ck == ME_CMP_LT) emit(b, enc_fcmgt_vec(dst, sb, sa, st->is_f64));
+                else emit(b, enc_fcmge_vec(dst, sb, sa, st->is_f64));
+                emit(b, enc_and_vec(dst, dst, ord));
+                if (!r_finite) nloop_free_tmp(st, sb);
+            }
+            nloop_free_tmp(st, sa);
+            nloop_free_tmp(st, ord);
+        }
+        if (lt) nloop_free_tmp(st, lr);
+        if (rt) nloop_free_tmp(st, rr);
+        *out_is_tmp = true;
+        return dst;
+    }
+    return -1;
+}
+
+static bool nloop_emit_scalar_lane(a64_buf *b, neon_loop_state *st, int idx_reg, bool indexed) {
+    const pj_loop_plan *plan = st->plan;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (plan->input_uniform[a]) {
+            emit(b, enc_ldr_x(8, 0, plan->input_vars[a]));
+            emit(b, enc_ldr_v_elem(st->in_reg[a], 8, st->sz));
+        } else if (indexed) {
+            emit(b, enc_ldr_v_idx(st->in_reg[a], NEON_IN_GPREGS[a], idx_reg, st->sz));
+        } else {
+            emit(b, enc_ldr_v_elem(st->in_reg[a], NEON_IN_GPREGS[a], st->sz));
+        }
+    }
+    for (int i = 0; i < plan->n_init; i++) {
+        bool t = false;
+        int r = nloop_eval_expr(b, st, plan->init[i].expr_node, false, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->init[i].local_idx];
+        if (r != dst) emit(b, enc_mov_vec(dst, r));
+        if (t) nloop_free_tmp(st, r);
+    }
+    neon_loop_emit_mov_i64(b, 14, plan->start);
+    neon_loop_emit_mov_i64(b, 15, plan->stop);
+    neon_loop_emit_mov_i64(b, 16, plan->step);
+    int lbl_l = b->count;
+    int br_brk = -1;
+    if (plan->has_break) {
+        bool t = false;
+        int ck = nloop_eval_expr(b, st, plan->break_cond, false, false, &t);
+        if (ck < 0) return false;
+        int a64_cc = (ck == ME_CMP_EQ) ? 0 : (ck == ME_CMP_NE) ? 1 : (ck == ME_CMP_LT) ? 4 :
+                     (ck == ME_CMP_LE) ? 9 : (ck == ME_CMP_GT) ? 12 : 10;
+        /* Branch over break block if condition is false (inverted condition). */
+        int br_nobrk = b->count;
+        emit(b, enc_bcond(a64_cc ^ 1, 0));
+        for (int j = 0; j < plan->n_break_assign; j++) {
+            bool bt = false;
+            int br = nloop_eval_expr(b, st, plan->break_assign[j].expr_node, false, false, &bt);
+            if (br < 0) return false;
+            int dst = st->loc_reg[plan->break_assign[j].local_idx];
+            if (br != dst) emit(b, enc_mov_vec(dst, br));
+            if (bt) nloop_free_tmp(st, br);
+        }
+        br_brk = b->count;
+        emit(b, enc_b(0));
+        patch_bcond(b, br_nobrk, b->count);
+    }
+    for (int i = 0; i < plan->n_body; i++) {
+        bool t = false;
+        int r = nloop_eval_expr(b, st, plan->body[i].expr_node, false, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->body[i].local_idx];
+        if (r != dst) emit(b, enc_mov_vec(dst, r));
+        if (t) nloop_free_tmp(st, r);
+    }
+    emit(b, enc_add_x_reg(14, 14, 16));
+    emit(b, enc_cmp_x_reg(14, 15));
+    emit(b, enc_bcond(plan->step > 0 ? 11 : 12, lbl_l - b->count));
+    if (br_brk >= 0) patch_b(b, br_brk, b->count);
+
+    bool rt = false;
+    int rr = nloop_eval_expr(b, st, plan->ret_node, false, false, &rt);
+    if (rr < 0) return false;
+    if (indexed) emit(b, enc_str_v_idx(rr, 6, idx_reg, st->sz));
+    else emit(b, enc_str_v_elem(rr, 6, 0, st->sz));
+    if (rt) nloop_free_tmp(st, rr);
+    return true;
+}
+
+static bool nloop_emit_vec_chunk(a64_buf *b, neon_loop_state *st, bool need_out_snap) {
+    const pj_loop_plan *plan = st->plan;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (plan->input_uniform[a]) {
+            emit(b, enc_ldr_x(8, 0, plan->input_vars[a]));
+            emit(b, enc_ldr_v_elem(st->in_reg[a], 8, st->sz));
+            emit(b, enc_dup_vec_lane0(st->in_reg[a], st->in_reg[a], st->sz));
+        } else {
+            emit(b, enc_ldr_q(st->in_reg[a], NEON_IN_GPREGS[a], 0));
+        }
+        if (st->in_masked_reg[a] >= 0 && st->in_masked_reg[a] != st->in_reg[a]) {
+            emit(b, enc_mov_vec(st->in_masked_reg[a], st->in_reg[a]));
+        }
+    }
+    if (plan->has_break) emit(b, enc_movi_allones(st->active_reg));
+    for (int i = 0; i < plan->n_init; i++) {
+        bool t = false;
+        int r = nloop_eval_expr(b, st, plan->init[i].expr_node, true, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->init[i].local_idx];
+        if (r != dst) emit(b, enc_mov_vec(dst, r));
+        if (t) nloop_free_tmp(st, r);
+    }
+    neon_loop_emit_mov_i64(b, 14, plan->start);
+    neon_loop_emit_mov_i64(b, 15, plan->stop);
+    neon_loop_emit_mov_i64(b, 16, plan->step);
+    int lbl_l = b->count;
+    int br_all_done = -1;
+    if (plan->has_break) {
+        bool ct = false;
+        int cond = nloop_eval_expr(b, st, plan->break_cond, true, true, &ct);
+        if (cond < 0) return false;
+        emit(b, enc_and_vec(cond, cond, st->active_reg));
+        neon_loop_test_zero_mask(b, cond, 12, 13);
+        int br_no_esc = b->count;
+        emit(b, enc_cbz_x(12, 0));
+
+        /* Cold escape path: update break-assigned locals via bsl(cond, new, old). */
+        for (int j = 0; j < plan->n_break_assign; j++) {
+            bool bt = false;
+            int br = nloop_eval_expr(b, st, plan->break_assign[j].expr_node, true, true, &bt);
+            int m = nloop_alloc_tmp(st);
+            if (br < 0 || m < 0) return false;
+            int dst = st->loc_reg[plan->break_assign[j].local_idx];
+            emit(b, enc_mov_vec(m, cond));
+            emit(b, enc_bsl_vec(m, br, dst));
+            emit(b, enc_mov_vec(dst, m));
+            nloop_free_tmp(st, m);
+            if (bt) nloop_free_tmp(st, br);
+        }
+        if (need_out_snap) {
+            bool rt = false;
+            int rr = nloop_eval_expr(b, st, plan->ret_node, true, true, &rt);
+            int m = nloop_alloc_tmp(st);
+            if (rr < 0 || m < 0) return false;
+            emit(b, enc_mov_vec(m, cond));
+            emit(b, enc_bsl_vec(m, rr, st->out_reg));
+            emit(b, enc_mov_vec(st->out_reg, m));
+            nloop_free_tmp(st, m);
+            if (rt) nloop_free_tmp(st, rr);
+        }
+        emit(b, enc_bic_vec(st->active_reg, st->active_reg, cond));
+        if (ct) nloop_free_tmp(st, cond);
+
+        neon_loop_test_zero_mask(b, st->active_reg, 12, 13);
+        br_all_done = b->count;
+        emit(b, enc_cbz_x(12, 0));
+
+        for (int j = 0; j < plan->n_locals; j++) {
+            if (plan->local_written_in_body & (1U << j)) {
+                emit(b, enc_and_vec(st->loc_reg[j], st->loc_reg[j], st->active_reg));
+            }
+        }
+        for (int a = 0; a < plan->n_inputs; a++) {
+            if (st->in_masked_reg[a] >= 0) {
+                emit(b, enc_and_vec(st->in_masked_reg[a], st->in_masked_reg[a], st->active_reg));
+            }
+        }
+        patch_bcond(b, br_no_esc, b->count);
+    }
+    for (int i = 0; i < plan->n_body; i++) {
+        bool t = false;
+        int r = nloop_eval_expr(b, st, plan->body[i].expr_node, true, true, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->body[i].local_idx];
+        if (r != dst) emit(b, enc_mov_vec(dst, r));
+        if (t) nloop_free_tmp(st, r);
+    }
+    emit(b, enc_add_x_reg(14, 14, 16));
+    emit(b, enc_cmp_x_reg(14, 15));
+    emit(b, enc_bcond(plan->step > 0 ? 11 : 12, lbl_l - b->count));
+    if (br_all_done >= 0) patch_bcond(b, br_all_done, b->count);
+
+    if (need_out_snap) {
+        bool rt = false;
+        int rr = nloop_eval_expr(b, st, plan->ret_node, true, true, &rt);
+        int m = nloop_alloc_tmp(st);
+        if (rr < 0 || m < 0) return false;
+        emit(b, enc_mov_vec(m, st->active_reg));
+        emit(b, enc_bsl_vec(m, rr, st->out_reg));
+        emit(b, enc_str_q(m, 6, 0));
+        nloop_free_tmp(st, m);
+        if (rt) nloop_free_tmp(st, rr);
+    } else {
+        bool rt = false;
+        int rr = nloop_eval_expr(b, st, plan->ret_node, true, true, &rt);
+        if (rr < 0) return false;
+        emit(b, enc_str_q(rr, 6, 0));
+        if (rt) nloop_free_tmp(st, rr);
+    }
+    return true;
+}
+
+bool dsl_menudet_try_emit_loop_simd(me_dsl_compiled_program *p, const pj_loop_plan *plan) {
+    if (!p || !plan || !dsl_menudet_simd_env_enabled("ME_DSL_JIT_NEON_FUSED") ||
+        !dsl_menudet_simd_env_enabled("ME_DSL_JIT_LOOP_FUSED")) return false;
+    if (plan->dtype != ME_FLOAT32 && plan->dtype != ME_FLOAT64) return false;
+
+    neon_loop_state st = {0};
+    st.plan = plan;
+    st.is_f64 = (plan->dtype == ME_FLOAT64) ? 1 : 0;
+    st.sz = st.is_f64 ? 3 : 2;
+    st.iter_gp = 14;
+    st.active_reg = -1;
+    st.out_reg = -1;
+    st.tmp_pool_mask = (1U << NEON_MAX_VREGS) - 1U;
+    for (int i = 0; i < ME_PJ_LOOP_MAX_INPUTS; i++) { st.in_reg[i] = -1; st.in_masked_reg[i] = -1; }
+    for (int i = 0; i < ME_PJ_LOOP_MAX_LOCALS; i++) st.loc_reg[i] = -1;
+
+    int next_v = 0;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (next_v >= NEON_MAX_VREGS) return false;
+        st.in_reg[a] = NEON_VREG_POOL[next_v++];
+        if (plan->vectorizable && (plan->input_used_in_body & (1U << a))) {
+            /* Reuse input register directly (reloaded every vector/scalar iteration). */
+            st.in_masked_reg[a] = st.in_reg[a];
+        }
+    }
+    for (int j = 0; j < plan->n_locals; j++) {
+        if (next_v >= NEON_MAX_VREGS) return false;
+        st.loc_reg[j] = NEON_VREG_POOL[next_v++];
+    }
+    bool ret_is_safe_local = (plan->nodes[plan->ret_node].kind == PJ_LOOP_NODE_LOCAL) &&
+                             !(plan->local_written_in_body & (1U << plan->nodes[plan->ret_node].idx));
+    bool need_out_snap = plan->vectorizable && plan->has_break && (plan->local_written_in_body != 0) &&
+                         !ret_is_safe_local;
+    if (plan->vectorizable && plan->has_break) {
+        if (next_v >= NEON_MAX_VREGS) return false;
+        st.active_reg = NEON_VREG_POOL[next_v++];
+    }
+    if (need_out_snap) {
+        if (next_v >= NEON_MAX_VREGS) return false;
+        st.out_reg = NEON_VREG_POOL[next_v++];
+    }
+    /* Reserve at least 6 temp regs for expressions + ordered NaN-safe compare. */
+    int max_lit = (NEON_MAX_VREGS - next_v >= 9) ? 3 : (NEON_MAX_VREGS - next_v >= 7) ? 1 : 0;
+    for (int i = 0; i < plan->n_nodes && st.n_lit_hoist < max_lit; i++) {
+        if (plan->nodes[i].kind != PJ_LOOP_NODE_LITERAL) continue;
+        uint64_t bits = plan->nodes[i].lit_bits;
+        bool seen = false;
+        for (int k = 0; k < st.n_lit_hoist; k++) if (st.lit_vals[k] == bits) seen = true;
+        if (!seen) {
+            st.lit_vals[st.n_lit_hoist] = bits;
+            st.lit_regs[st.n_lit_hoist] = NEON_VREG_POOL[next_v++];
+            st.n_lit_hoist++;
+        }
+    }
+    if (NEON_MAX_VREGS - next_v < 5) return false;
+    st.tmp_pool_mask = ((1U << NEON_MAX_VREGS) - 1U) & ~((1U << next_v) - 1U);
+
+    int lanes = st.is_f64 ? 2 : 4;
+    int elem_bytes = st.is_f64 ? 8 : 4;
+
+    a64_buf b = {0};
+    emit(&b, enc_cmp_x_imm(2, 0));
+    int br_neg = b.count; emit(&b, enc_bcond(11, 0));
+    int br_zero = b.count; emit(&b, enc_bcond(0, 0));
+    emit(&b, enc_ldr_x(3, 0, p->n_inputs));
+    int br_masked = b.count; emit(&b, enc_cbnz_x(3, 0));
+
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) emit(&b, enc_ldr_x(NEON_IN_GPREGS[a], 0, plan->input_vars[a]));
+    }
+    emit(&b, enc_mov_x(6, 1));
+    emit(&b, enc_mov_x(4, 2));
+    for (int k = 0; k < st.n_lit_hoist; k++) {
+        neon_loop_emit_lit(&b, st.lit_regs[k], st.lit_vals[k], st.is_f64, plan->vectorizable);
+    }
+
+    if (plan->vectorizable) {
+        emit(&b, enc_cmp_x_imm(4, lanes));
+        int br_skip_v = b.count; emit(&b, enc_bcond(11, 0));
+        int lbl_v = b.count;
+        if (!nloop_emit_vec_chunk(&b, &st, need_out_snap)) return false;
+        for (int a = 0; a < plan->n_inputs; a++) {
+            if (!plan->input_uniform[a]) emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], lanes * elem_bytes));
+        }
+        emit(&b, enc_add_x_imm(6, 6, 16));
+        emit(&b, enc_subs_x_imm(4, 4, lanes));
+        emit(&b, enc_cmp_x_imm(4, lanes));
+        emit(&b, enc_bcond(10, lbl_v - b.count));
+        patch_bcond(&b, br_skip_v, b.count);
+    }
+
+    emit(&b, enc_cmp_x_imm(4, 0));
+    int br_skip_sc = b.count; emit(&b, enc_bcond(13, 0));
+    int lbl_sc = b.count;
+    if (!nloop_emit_scalar_lane(&b, &st, 0, false)) return false;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) emit(&b, enc_add_x_imm(NEON_IN_GPREGS[a], NEON_IN_GPREGS[a], elem_bytes));
+    }
+    emit(&b, enc_add_x_imm(6, 6, elem_bytes));
+    emit(&b, enc_subs_x_imm(4, 4, 1));
+    emit(&b, enc_bcond(1, lbl_sc - b.count));
+
+    int lbl_done = b.count;
+    patch_bcond(&b, br_zero, lbl_done);
+    patch_bcond(&b, br_skip_sc, lbl_done);
+    emit(&b, enc_movz_w(0, 0, 0));
+    emit(&b, 0xD65F03C0U);
+
+    patch_bcond(&b, br_neg, b.count);
+    emit(&b, 0x12800000U); /* mov w0, #-1 */
+    emit(&b, 0xD65F03C0U);
+
+    patch_bcond(&b, br_masked, b.count);
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) emit(&b, enc_ldr_x(NEON_IN_GPREGS[a], 0, plan->input_vars[a]));
+    }
+    emit(&b, enc_mov_x(6, 1));
+    emit(&b, enc_movz_w(4, 0, 0));
+    for (int k = 0; k < st.n_lit_hoist; k++) {
+        neon_loop_emit_lit(&b, st.lit_regs[k], st.lit_vals[k], st.is_f64, false);
+    }
+    int lbl_ml = b.count;
+    emit(&b, enc_ldrb_reg(5, 3, 4));
+    int br_mskip = b.count; emit(&b, enc_cbz_w(5, 0));
+    if (!nloop_emit_scalar_lane(&b, &st, 4, true)) return false;
+    patch_bcond(&b, br_mskip, b.count);
+    emit(&b, enc_add_x_imm(4, 4, 1));
+    emit(&b, enc_cmp_x_reg(4, 2));
+    emit(&b, enc_bcond(11, lbl_ml - b.count));
+    emit(&b, enc_movz_w(0, 0, 0));
+    emit(&b, 0xD65F03C0U);
+
+    if (b.overflow) return false;
+    size_t code_bytes = (size_t)b.count * sizeof(uint32_t), alloc_size = 0;
+    void *mem = alloc_exec_mem(b.insns, code_bytes, &alloc_size);
+    if (!mem) return false;
+
+    p->jit_simd_mem = mem;
+    p->jit_simd_mem_size = alloc_size;
+    p->jit_simd_fn = (me_dsl_jit_kernel_fn)mem;
+    p->jit_kernel_fn = p->jit_simd_fn;
+    dsl_tracef("menudet jit neon loop fused: dtype=%s vec=%d locals=%d nodes=%d bytes=%zu",
+               st.is_f64 ? "double" : "float", plan->vectorizable ? 1 : 0,
+               plan->n_locals, plan->n_nodes, code_bytes);
+    return true;
+}
+
 bool dsl_menudet_emit_subdag_simd(const me_dsl_compiled_program *p,
                                   const pj_arith_dag *dag,
                                   int n_stage_inputs,
@@ -1325,6 +1855,12 @@ void dsl_menudet_simd_free(me_dsl_compiled_program *p) {
 bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *dag) {
     (void)p;
     (void)dag;
+    return false;
+}
+
+bool dsl_menudet_try_emit_loop_simd(me_dsl_compiled_program *p, const pj_loop_plan *plan) {
+    (void)p;
+    (void)plan;
     return false;
 }
 

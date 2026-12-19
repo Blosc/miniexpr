@@ -1176,6 +1176,171 @@ static void check_phase_b_math_fuse(void) {
     free(fx); free(fo); free(fr); free(dx); free(do_); free(dr); free(mask);
 }
 
+static void check_phase_d_loops(void) {
+    bool expect_jit = false;
+#if (defined(__aarch64__) && !defined(_WIN32)) || defined(__x86_64__) || defined(_M_X64)
+#if !defined(__EMSCRIPTEN__)
+    expect_jit = !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_LOOP_FUSED") &&
+                 !getenv("ME_DSL_JIT_NEON_FUSED") && !getenv("ME_DSL_JIT_AVX2_FUSED");
+#endif
+#endif
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+    opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT;
+    opts.inherit_environment = false;
+    me_run_options r_ref = ME_RUN_OPTIONS_INITIALIZER;
+    r_ref.execution = ME_RUN_INTERPRET;
+
+    const char *m32_src =
+        "def mandelbrot(cr, ci):\n"
+        "    zr = float32(0.0)\n"
+        "    zi = float32(0.0)\n"
+        "    escape_iter = float32(100.0)\n"
+        "    for i in range(100):\n"
+        "        if zr * zr + zi * zi > float32(4.0):\n"
+        "            escape_iter = float32(i)\n"
+        "            break\n"
+        "        zr_new = zr * zr - zi * zi + cr\n"
+        "        zi = float32(2.0) * zr * zi + ci\n"
+        "        zr = zr_new\n"
+        "    return escape_iter\n";
+    const char *m64_src =
+        "def mandelbrot64(cr, ci):\n"
+        "    zr = 0.0\n"
+        "    zi = 0.0\n"
+        "    escape_iter = 100.0\n"
+        "    for i in range(100):\n"
+        "        if zr * zr + zi * zi > 4.0:\n"
+        "            escape_iter = i + 0.0\n"
+        "            break\n"
+        "        zr_new = zr * zr - zi * zi + cr\n"
+        "        zi = 2.0 * zr * zi + ci\n"
+        "        zr = zr_new\n"
+        "    return escape_iter\n";
+
+    const size_t lens[] = {0, 1, 3, 4, 7, 8, 15, 16, 17, 128 * 128};
+    const size_t max_n = 128 * 128;
+    float *cr32 = malloc(max_n * sizeof(float)), *ci32 = malloc(max_n * sizeof(float));
+    float *o32 = calloc(max_n, sizeof(float)), *r32 = calloc(max_n, sizeof(float));
+    double *cr64 = malloc(max_n * sizeof(double)), *ci64 = malloc(max_n * sizeof(double));
+    double *o64 = calloc(max_n, sizeof(double)), *r64 = calloc(max_n, sizeof(double));
+    uint8_t *mask = malloc(max_n);
+    for (size_t i = 0; i < max_n; i++) {
+        size_t x = i % 128, y = i / 128;
+        cr32[i] = -2.0f + 2.6f * (float)x / 127.0f;
+        ci32[i] = 1.1f - 2.2f * (float)y / 127.0f;
+        cr64[i] = (double)cr32[i];
+        ci64[i] = (double)ci32[i];
+        mask[i] = (uint8_t)((i % 3) != 0);
+    }
+    /* Inject special cases in the first 16 lanes: qNaN, +Inf, never-escape (0,0), all-escape (10,0). */
+    cr32[0] = NAN; ci32[0] = 0.0f;
+    cr32[1] = INFINITY; ci32[1] = 0.0f;
+    cr32[2] = 0.0f; ci32[2] = 0.0f;
+    cr32[3] = 10.0f; ci32[3] = 0.0f;
+    cr64[0] = NAN; ci64[0] = 0.0;
+    cr64[1] = INFINITY; ci64[1] = 0.0;
+    cr64[2] = 0.0; ci64[2] = 0.0;
+    cr64[3] = 10.0; ci64[3] = 0.0;
+
+    me_input_spec ins32[2] = {{"cr", ME_FLOAT32, 0}, {"ci", ME_FLOAT32, 0}};
+    me_signature sig32 = ME_SIGNATURE_INITIALIZER;
+    sig32.inputs = ins32; sig32.ninputs = 2; sig32.output_dtype = ME_FLOAT32; sig32.cardinality = ME_ELEMENTWISE;
+    me_kernel *k32 = NULL; me_error err = {0};
+    assert(me_prepare_menudet("0.2", m32_src, &sig32, &opts, &k32, &err) == ME_SUCCESS && k32);
+    if (expect_jit) assert(k32->program->jit_simd_fn != NULL);
+
+    me_input_spec ins64[2] = {{"cr", ME_FLOAT64, 0}, {"ci", ME_FLOAT64, 0}};
+    me_signature sig64 = ME_SIGNATURE_INITIALIZER;
+    sig64.inputs = ins64; sig64.ninputs = 2; sig64.output_dtype = ME_FLOAT64; sig64.cardinality = ME_ELEMENTWISE;
+    me_kernel *k64 = NULL;
+    assert(me_prepare_menudet("0.2", m64_src, &sig64, &opts, &k64, &err) == ME_SUCCESS && k64);
+    if (expect_jit) assert(k64->program->jit_simd_fn != NULL);
+
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        size_t n = lens[li];
+        for (int mm = 0; mm < 3; mm++) {
+            me_block blk = ME_BLOCK_INITIALIZER;
+            blk.nitems = n;
+            if (mm == 1) { blk.valid_mask = mask; blk.valid_mask_capacity = n; }
+            else if (mm == 2) {
+                memset(mask, 0, n);
+                if (n > 0) mask[n - 1] = 1;
+                blk.valid_mask = mask; blk.valid_mask_capacity = n;
+            }
+            me_fp_status fp_o = {0}, fp_r = {0};
+            me_run_options ro = ME_RUN_OPTIONS_INITIALIZER; ro.fp_status = &fp_o;
+            me_run_options rr = r_ref; rr.fp_status = &fp_r;
+            me_buffer b32[2] = {{cr32, n * sizeof(float)}, {ci32, n * sizeof(float)}};
+            memset(o32, 0xA5, n * sizeof(float)); memset(r32, 0xA5, n * sizeof(float));
+            assert(me_eval_block(k32, b32, 2, (me_mut_buffer){r32, n * sizeof(float)}, &blk, &rr, &err) == ME_SUCCESS);
+            assert(me_eval_block(k32, b32, 2, (me_mut_buffer){o32, n * sizeof(float)}, &blk, &ro, &err) == ME_SUCCESS);
+            assert(memcmp(o32, r32, n * sizeof(float)) == 0);
+            assert(fp_o.flags == fp_r.flags);
+
+            if (n <= 1024) {
+                fp_o = (me_fp_status){0}; fp_r = (me_fp_status){0};
+                me_buffer b64[2] = {{cr64, n * sizeof(double)}, {ci64, n * sizeof(double)}};
+                memset(o64, 0xA5, n * sizeof(double)); memset(r64, 0xA5, n * sizeof(double));
+                assert(me_eval_block(k64, b64, 2, (me_mut_buffer){r64, n * sizeof(double)}, &blk, &rr, &err) == ME_SUCCESS);
+                assert(me_eval_block(k64, b64, 2, (me_mut_buffer){o64, n * sizeof(double)}, &blk, &ro, &err) == ME_SUCCESS);
+                assert(memcmp(o64, r64, n * sizeof(double)) == 0);
+                assert(fp_o.flags == fp_r.flags);
+            }
+            if (mm == 2) {
+                for (size_t i = 0; i < n; i++) mask[i] = (uint8_t)((i % 3) != 0);
+            }
+        }
+    }
+    /* All-escape iter 0 (no NaN) and never-escape */
+    for (size_t i = 0; i < 32; i++) { cr32[i] = 10.0f; ci32[i] = 10.0f; }
+    {
+        me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = 32;
+        me_buffer b32[2] = {{cr32, 32 * sizeof(float)}, {ci32, 32 * sizeof(float)}};
+        me_fp_status fp_o = {0}, fp_r = {0};
+        me_run_options ro = ME_RUN_OPTIONS_INITIALIZER; ro.fp_status = &fp_o;
+        me_run_options rr = r_ref; rr.fp_status = &fp_r;
+        assert(me_eval_block(k32, b32, 2, (me_mut_buffer){r32, 32 * sizeof(float)}, &blk, &rr, &err) == ME_SUCCESS);
+        assert(me_eval_block(k32, b32, 2, (me_mut_buffer){o32, 32 * sizeof(float)}, &blk, &ro, &err) == ME_SUCCESS);
+        assert(memcmp(o32, r32, 32 * sizeof(float)) == 0 && fp_o.flags == fp_r.flags);
+    }
+    me_kernel_free(k32);
+    me_kernel_free(k64);
+
+    /* Non-zero-safe division-in-loop -> scalar fused loop preserving exact FE_DIVBYZERO. */
+    const char *div_loop_src =
+        "def dloop(x):\n"
+        "    acc = float32(0.0)\n"
+        "    for i in range(4):\n"
+        "        if acc > float32(10.0):\n"
+        "            break\n"
+        "        acc = acc + float32(1.0) / x\n"
+        "    return acc\n";
+    float dx[16], do_v[16], dr_v[16];
+    for (int i = 0; i < 16; i++) dx[i] = (i == 5) ? 0.0f : (float)(i + 1) * 0.5f;
+    me_input_spec ins_d[1] = {{"x", ME_FLOAT32, 0}};
+    me_signature sig_d = ME_SIGNATURE_INITIALIZER;
+    sig_d.inputs = ins_d; sig_d.ninputs = 1; sig_d.output_dtype = ME_FLOAT32; sig_d.cardinality = ME_ELEMENTWISE;
+    me_kernel *kd = NULL;
+    assert(me_prepare_menudet("0.2", div_loop_src, &sig_d, &opts, &kd, &err) == ME_SUCCESS && kd);
+    if (expect_jit) assert(kd->program->jit_simd_fn != NULL);
+    {
+        me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = 16;
+        me_buffer bd = {dx, sizeof(dx)};
+        me_fp_status fp_o = {0}, fp_r = {0};
+        me_run_options ro = ME_RUN_OPTIONS_INITIALIZER; ro.fp_status = &fp_o;
+        me_run_options rr = r_ref; rr.fp_status = &fp_r;
+        assert(me_eval_block(kd, &bd, 1, (me_mut_buffer){dr_v, sizeof(dr_v)}, &blk, &rr, &err) == ME_SUCCESS);
+        assert(me_eval_block(kd, &bd, 1, (me_mut_buffer){do_v, sizeof(do_v)}, &blk, &ro, &err) == ME_SUCCESS);
+        assert(memcmp(do_v, dr_v, sizeof(do_v)) == 0);
+        assert(fp_o.flags == fp_r.flags);
+    }
+    me_kernel_free(kd);
+    free(cr32); free(ci32); free(o32); free(r32);
+    free(cr64); free(ci64); free(o64); free(r64); free(mask);
+}
+
 int main(void) {
     const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025};
     const char *ab[] = {"a", "b"};
@@ -1254,6 +1419,7 @@ int main(void) {
     check_cc_loop_and_dead_fp_flags();
     check_phase_a_coverage();
     check_phase_b_math_fuse();
+    check_phase_d_loops();
     printf("test_dsl_menudet_neon: ALL PASSED\n");
     return 0;
 }

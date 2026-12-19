@@ -1175,6 +1175,451 @@ bool dsl_menudet_try_emit_avx512(me_dsl_compiled_program *p, const pj_arith_dag 
     return true;
 }
 
+static void zg_add_r64_rr(z64_buf *b, int dst, int src) {
+    zrex(b, 1, src, 0, dst); z8(b, 0x01); zmodrm_rr(b, src, dst);
+}
+static void zv_fp_mov_k(z64_buf *b, int dst, int src, int sz, int aaa, int z) {
+    if (aaa == 0 && dst == src) return;
+    zevex_rr(b, 1, sz == 3 ? 1 : 0, 2, sz == 3 ? 1 : 0, z, aaa, 0, dst, src);
+    z8(b, 0x28); zmodrm_rr(b, dst, src);
+}
+static void zv_cvtsi64_to_fp(z64_buf *b, int dst, int gp_src, int sz) {
+    zevex_rr(b, 1, 1, 0, sz == 3 ? 3 : 2, 0, 0, dst, dst, gp_src);
+    z8(b, 0x2A); zmodrm_rr(b, dst, gp_src);
+}
+static void zk_movw_k_r32(z64_buf *b, int kdst, int r32) {
+    z8(b, 0xC5); z8(b, 0xF8); z8(b, 0x92); zmodrm_rr(b, kdst, r32);
+}
+static void zk_andw(z64_buf *b, int kdst, int ka, int kb) {
+    z8(b, 0xC5); z8(b, (uint8_t)(0xFCU ^ (ka << 3))); z8(b, 0x41); zmodrm_rr(b, kdst, kb);
+}
+static void zk_andnw(z64_buf *b, int kdst, int ka, int kb) {
+    z8(b, 0xC5); z8(b, (uint8_t)(0xFCU ^ (ka << 3))); z8(b, 0x42); zmodrm_rr(b, kdst, kb);
+}
+static void zk_testw(z64_buf *b, int ka, int kb) {
+    z8(b, 0xC5); z8(b, 0xF8); z8(b, 0x98); zmodrm_rr(b, ka, kb);
+}
+
+typedef struct {
+    const pj_loop_plan *plan;
+    int sz;
+    int is_f64;
+    int loc_reg[ME_PJ_LOOP_MAX_LOCALS];
+    int in_reg[ME_PJ_LOOP_MAX_INPUTS];
+    int out_reg;
+    int sign_reg;
+    int abs_reg;
+    int n_lit_hoist;
+    uint64_t lit_vals[4];
+    int lit_regs[4];
+    uint32_t tmp_pool_mask;
+} a512_loop_state;
+
+static int zloop_alloc_tmp(a512_loop_state *st) { return zpool_alloc(&st->tmp_pool_mask); }
+static void zloop_free_tmp(a512_loop_state *st, int r) { zpool_free(&st->tmp_pool_mask, r); }
+
+static int zloop_eval_expr(z64_buf *b, a512_loop_state *st, int idx, bool vec, bool *out_is_tmp) {
+    const pj_loop_node *n = &st->plan->nodes[idx];
+    *out_is_tmp = false;
+    if (n->kind == PJ_LOOP_NODE_LOCAL) return st->loc_reg[n->idx];
+    if (n->kind == PJ_LOOP_NODE_VAR) return st->in_reg[n->idx];
+    if (n->kind == PJ_LOOP_NODE_LITERAL) {
+        for (int k = 0; k < st->n_lit_hoist; k++) {
+            if (st->lit_vals[k] == n->lit_bits) return st->lit_regs[k];
+        }
+        int r = zloop_alloc_tmp(st);
+        if (r < 0) return -1;
+        zv_load_lit(b, r, n->lit_bits, st->sz);
+        if (vec) zv_broadcast(b, r, r, true, st->sz);
+        *out_is_tmp = true;
+        return r;
+    }
+    if (n->kind == PJ_LOOP_NODE_ITER) {
+        int r = zloop_alloc_tmp(st);
+        if (r < 0) return -1;
+        zv_cvtsi64_to_fp(b, r, 12, st->sz);
+        if (vec) zv_broadcast(b, r, r, true, st->sz);
+        *out_is_tmp = true;
+        return r;
+    }
+    if (n->kind == PJ_LOOP_NODE_UNARY) {
+        bool lt = false;
+        int lr = zloop_eval_expr(b, st, n->left, vec, &lt);
+        if (lr < 0) return -1;
+        int dst = lt ? lr : zloop_alloc_tmp(st);
+        if (dst < 0) return -1;
+        if (n->op == 0) zv_fp_xor(b, dst, lr, st->sign_reg, st->sz);
+        else if (n->op == 1) zv_fp_and(b, dst, lr, st->abs_reg, st->sz);
+        else zv_fp_sqrt(b, dst, lr, st->sz, vec);
+        *out_is_tmp = true;
+        return dst;
+    }
+    if (n->kind == PJ_LOOP_NODE_BINARY) {
+        bool lt = false, rt = false;
+        int lr = zloop_eval_expr(b, st, n->left, vec, &lt);
+        int rr = zloop_eval_expr(b, st, n->right, vec, &rt);
+        if (lr < 0 || rr < 0) return -1;
+        int dst = lt ? lr : rt ? rr : zloop_alloc_tmp(st);
+        if (dst < 0) return -1;
+        zv_fp_bin(b, n->op, dst, lr, rr, st->sz, vec);
+        if (lt && dst != lr) zloop_free_tmp(st, lr);
+        if (rt && dst != rr) zloop_free_tmp(st, rr);
+        *out_is_tmp = true;
+        return dst;
+    }
+    if (n->kind == PJ_LOOP_NODE_COMPARE) {
+        me_cmp_kind ck = (me_cmp_kind)n->op;
+        bool lt = false, rt = false;
+        int lr = zloop_eval_expr(b, st, n->left, vec, &lt);
+        int rr = zloop_eval_expr(b, st, n->right, vec, &rt);
+        if (lr < 0 || rr < 0) return -1;
+        if (!vec) {
+            int lhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? rr : lr;
+            int rhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? lr : rr;
+            zevex_rr(b, 1, st->sz == 3 ? 1 : 0, 0, st->sz == 3 ? 1 : 0, 0, 0, 0, lhs, rhs);
+            z8(b, 0x2E); zmodrm_rr(b, lhs, rhs);
+            if (lt) zloop_free_tmp(st, lr);
+            if (rt) zloop_free_tmp(st, rr);
+            return ck;
+        }
+        zv_cmp_to_k1(b, ck, lr, rr, true, st->sz, false, true);
+        if (lt) zloop_free_tmp(st, lr);
+        if (rt) zloop_free_tmp(st, rr);
+        return 1;
+    }
+    return -1;
+}
+
+static bool zloop_emit_scalar_lane(z64_buf *b, a512_loop_state *st, int idx_reg, bool indexed) {
+    const pj_loop_plan *plan = st->plan;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (plan->input_uniform[a]) {
+            zg_load_r64_disp(b, 0, 7, plan->input_vars[a] * 8);
+            zv_load_elem(b, st->in_reg[a], 0, st->sz, false, 0);
+        } else {
+            zv_load_elem(b, st->in_reg[a], A512_IN_GPREGS[a], st->sz, indexed, idx_reg);
+        }
+    }
+    for (int i = 0; i < plan->n_init; i++) {
+        bool t = false;
+        int r = zloop_eval_expr(b, st, plan->init[i].expr_node, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->init[i].local_idx];
+        if (r != dst) zv_fp_mov_k(b, dst, r, st->sz, 0, 0);
+        if (t) zloop_free_tmp(st, r);
+    }
+    zg_mov_r64_imm(b, 12, (uint64_t)plan->start);
+    zg_mov_r64_imm(b, 13, (uint64_t)plan->stop);
+    zg_mov_r64_imm(b, 14, (uint64_t)plan->step);
+    int lbl_l = b->len;
+    int j_brk = -1;
+    if (plan->has_break) {
+        bool t = false;
+        int ck = zloop_eval_expr(b, st, plan->break_cond, false, &t);
+        if (ck < 0) return false;
+        int j_nobrk = -1;
+        if (ck == ME_CMP_EQ) {
+            z8(b, 0x0F); z8(b, 0x94); z8(b, 0xC0);
+            z8(b, 0x0F); z8(b, 0x9B); z8(b, 0xC4);
+            z8(b, 0x20); z8(b, 0xE0);
+            z8(b, 0x84); z8(b, 0xC0);
+            j_nobrk = zg_jcc_rel32(b, 0x04);
+        } else if (ck == ME_CMP_NE) {
+            z8(b, 0x0F); z8(b, 0x95); z8(b, 0xC0);
+            z8(b, 0x0F); z8(b, 0x9A); z8(b, 0xC4);
+            z8(b, 0x08); z8(b, 0xE0);
+            z8(b, 0x84); z8(b, 0xC0);
+            j_nobrk = zg_jcc_rel32(b, 0x04);
+        } else if (ck == ME_CMP_GT || ck == ME_CMP_LT) {
+            j_nobrk = zg_jcc_rel32(b, 0x06);
+        } else {
+            j_nobrk = zg_jcc_rel32(b, 0x02);
+        }
+        for (int j = 0; j < plan->n_break_assign; j++) {
+            bool bt = false;
+            int br = zloop_eval_expr(b, st, plan->break_assign[j].expr_node, false, &bt);
+            if (br < 0) return false;
+            int dst = st->loc_reg[plan->break_assign[j].local_idx];
+            if (br != dst) zv_fp_mov_k(b, dst, br, st->sz, 0, 0);
+            if (bt) zloop_free_tmp(st, br);
+        }
+        j_brk = zg_jmp_rel32(b);
+        zpatch_rel32(b, j_nobrk, b->len);
+    }
+    for (int i = 0; i < plan->n_body; i++) {
+        bool t = false;
+        int r = zloop_eval_expr(b, st, plan->body[i].expr_node, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->body[i].local_idx];
+        if (r != dst) zv_fp_mov_k(b, dst, r, st->sz, 0, 0);
+        if (t) zloop_free_tmp(st, r);
+    }
+    zg_add_r64_rr(b, 12, 14);
+    zg_cmp_r64_rr(b, 12, 13);
+    zpatch_rel32(b, zg_jcc_rel32(b, plan->step > 0 ? 0x0C : 0x0F), lbl_l);
+    if (j_brk >= 0) zpatch_rel32(b, j_brk, b->len);
+    bool rt = false;
+    int rr = zloop_eval_expr(b, st, plan->ret_node, false, &rt);
+    if (rr < 0) return false;
+    zv_store_elem(b, rr, 6, st->sz, indexed, idx_reg);
+    if (rt) zloop_free_tmp(st, rr);
+    return true;
+}
+
+static bool zloop_emit_vec_chunk(z64_buf *b, a512_loop_state *st, bool need_out_snap) {
+    const pj_loop_plan *plan = st->plan;
+    int lanes = st->is_f64 ? 8 : 16;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (plan->input_uniform[a]) {
+            zg_load_r64_disp(b, 0, 7, plan->input_vars[a] * 8);
+            zv_load_elem(b, st->in_reg[a], 0, st->sz, false, 0);
+            zv_broadcast(b, st->in_reg[a], st->in_reg[a], true, st->sz);
+        } else {
+            zv_load_zmm(b, st->in_reg[a], A512_IN_GPREGS[a], 0, st->sz);
+        }
+    }
+    if (plan->has_break) {
+        zg_mov_r32_imm(b, 0, lanes == 16 ? 0xFFFFU : 0x00FFU);
+        zk_movw_k_r32(b, 2, 0);
+    }
+    for (int i = 0; i < plan->n_init; i++) {
+        bool t = false;
+        int r = zloop_eval_expr(b, st, plan->init[i].expr_node, true, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->init[i].local_idx];
+        if (r != dst) zv_fp_mov_k(b, dst, r, st->sz, 0, 0);
+        if (t) zloop_free_tmp(st, r);
+    }
+    zg_mov_r64_imm(b, 12, (uint64_t)plan->start);
+    zg_mov_r64_imm(b, 13, (uint64_t)plan->stop);
+    zg_mov_r64_imm(b, 14, (uint64_t)plan->step);
+    int lbl_l = b->len;
+    int j_all_done = -1;
+    if (plan->has_break) {
+        bool ct = false;
+        if (zloop_eval_expr(b, st, plan->break_cond, true, &ct) < 0) return false;
+        zk_andw(b, 1, 1, 2);
+        zk_testw(b, 1, 1);
+        int j_no_esc = zg_jcc_rel32(b, 0x04);
+        for (int j = 0; j < plan->n_break_assign; j++) {
+            bool bt = false;
+            int br = zloop_eval_expr(b, st, plan->break_assign[j].expr_node, true, &bt);
+            if (br < 0) return false;
+            int dst = st->loc_reg[plan->break_assign[j].local_idx];
+            zv_blendm(b, dst, br, dst, true, st->sz);
+            if (bt) zloop_free_tmp(st, br);
+        }
+        if (need_out_snap) {
+            bool rt = false;
+            int rr = zloop_eval_expr(b, st, plan->ret_node, true, &rt);
+            if (rr < 0) return false;
+            zv_blendm(b, st->out_reg, rr, st->out_reg, true, st->sz);
+            if (rt) zloop_free_tmp(st, rr);
+        }
+        zk_andnw(b, 2, 1, 2);
+        zk_testw(b, 2, 2);
+        j_all_done = zg_jcc_rel32(b, 0x04);
+        for (int j = 0; j < plan->n_locals; j++) {
+            if (plan->local_written_in_body & (1U << j)) {
+                zv_fp_mov_k(b, st->loc_reg[j], st->loc_reg[j], st->sz, 2, 1);
+            }
+        }
+        for (int a = 0; a < plan->n_inputs; a++) {
+            if (plan->input_used_in_body & (1U << a)) {
+                zv_fp_mov_k(b, st->in_reg[a], st->in_reg[a], st->sz, 2, 1);
+            }
+        }
+        zpatch_rel32(b, j_no_esc, b->len);
+    }
+    for (int i = 0; i < plan->n_body; i++) {
+        bool t = false;
+        int r = zloop_eval_expr(b, st, plan->body[i].expr_node, true, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->body[i].local_idx];
+        if (r != dst) zv_fp_mov_k(b, dst, r, st->sz, 0, 0);
+        if (t) zloop_free_tmp(st, r);
+    }
+    zg_add_r64_rr(b, 12, 14);
+    zg_cmp_r64_rr(b, 12, 13);
+    zpatch_rel32(b, zg_jcc_rel32(b, plan->step > 0 ? 0x0C : 0x0F), lbl_l);
+    if (j_all_done >= 0) zpatch_rel32(b, j_all_done, b->len);
+
+    bool rt = false;
+    int rr = zloop_eval_expr(b, st, plan->ret_node, true, &rt);
+    if (rr < 0) return false;
+    if (need_out_snap) {
+        zk_andw(b, 1, 2, 2);
+        zv_blendm(b, st->out_reg, rr, st->out_reg, true, st->sz);
+        zv_store_zmm(b, 6, 0, st->out_reg, st->sz);
+    } else {
+        zv_store_zmm(b, 6, 0, rr, st->sz);
+    }
+    if (rt) zloop_free_tmp(st, rr);
+    return true;
+}
+
+bool dsl_menudet_try_emit_loop_avx512(me_dsl_compiled_program *p, const pj_loop_plan *plan) {
+    if (!p || !plan || !dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX512_FUSED") ||
+        !dsl_menudet_simd_env_enabled("ME_DSL_JIT_LOOP_FUSED")) return false;
+    if (!cpu_has_avx512()) return false;
+    if (plan->dtype != ME_FLOAT32 && plan->dtype != ME_FLOAT64) return false;
+
+    bool need_sign = false, need_abs = false;
+    for (int i = 0; i < plan->n_nodes; i++) {
+        if (plan->nodes[i].kind == PJ_LOOP_NODE_UNARY) {
+            if (plan->nodes[i].op == 0) need_sign = true;
+            else if (plan->nodes[i].op == 1) need_abs = true;
+        }
+    }
+
+    a512_loop_state st = {0};
+    st.plan = plan;
+    st.is_f64 = (plan->dtype == ME_FLOAT64) ? 1 : 0;
+    st.sz = st.is_f64 ? 3 : 2;
+    st.out_reg = st.sign_reg = st.abs_reg = -1;
+    int next_p = 0;
+    if (need_sign) st.sign_reg = A512_ZMM_POOL[next_p++];
+    if (need_abs) st.abs_reg = A512_ZMM_POOL[next_p++];
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (next_p >= A512_POOL_SIZE) return false;
+        st.in_reg[a] = A512_ZMM_POOL[next_p++];
+    }
+    for (int j = 0; j < plan->n_locals; j++) {
+        if (next_p >= A512_POOL_SIZE) return false;
+        st.loc_reg[j] = A512_ZMM_POOL[next_p++];
+    }
+    bool ret_is_safe_local = (plan->nodes[plan->ret_node].kind == PJ_LOOP_NODE_LOCAL) &&
+                             !(plan->local_written_in_body & (1U << plan->nodes[plan->ret_node].idx));
+    bool need_out_snap = plan->vectorizable && plan->has_break && (plan->local_written_in_body != 0) &&
+                         !ret_is_safe_local;
+    if (need_out_snap) {
+        if (next_p >= A512_POOL_SIZE) return false;
+        st.out_reg = A512_ZMM_POOL[next_p++];
+    }
+    int max_lit = (A512_POOL_SIZE - next_p >= 8) ? 3 : (A512_POOL_SIZE - next_p >= 6) ? 1 : 0;
+    for (int i = 0; i < plan->n_nodes && st.n_lit_hoist < max_lit; i++) {
+        if (plan->nodes[i].kind != PJ_LOOP_NODE_LITERAL) continue;
+        uint64_t bits = plan->nodes[i].lit_bits;
+        bool seen = false;
+        for (int k = 0; k < st.n_lit_hoist; k++) if (st.lit_vals[k] == bits) seen = true;
+        if (!seen) { st.lit_vals[st.n_lit_hoist] = bits; st.lit_regs[st.n_lit_hoist++] = A512_ZMM_POOL[next_p++]; }
+    }
+    if (A512_POOL_SIZE - next_p < 4) return false;
+    st.tmp_pool_mask = ((A512_POOL_SIZE == 32) ? 0xFFFFFFFFU : ((1U << A512_POOL_SIZE) - 1U)) &
+                       ~((1U << next_p) - 1U);
+
+    int lanes = st.is_f64 ? 8 : 16;
+    int elem_bytes = st.is_f64 ? 8 : 4;
+
+    z64_buf b = {0};
+    zg_push(&b, 5); zg_push(&b, 3); zg_push(&b, 12); zg_push(&b, 13); zg_push(&b, 14); zg_push(&b, 15);
+#if defined(_WIN32) || defined(_WIN64)
+    zg_push(&b, 7); zg_push(&b, 6);
+    zg_mov_rr(&b, 7, 1); zg_mov_rr(&b, 6, 2); zg_mov_rr(&b, 2, 8);
+#endif
+    zg_test_rr(&b, 1, 2, 2);
+    int j_neg = zg_jcc_rel32(&b, 0x0C);
+    int j_zero = zg_jcc_rel32(&b, 0x04);
+    zg_load_r64_disp(&b, 5, 7, p->n_inputs * 8);
+    zg_test_rr(&b, 1, 5, 5);
+    int j_masked = zg_jcc_rel32(&b, 0x05);
+
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) zg_load_r64_disp(&b, A512_IN_GPREGS[a], 7, plan->input_vars[a] * 8);
+    }
+    if (st.sign_reg >= 0) {
+        zv_load_lit(&b, st.sign_reg, st.is_f64 ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000), st.sz);
+        if (plan->vectorizable) zv_broadcast(&b, st.sign_reg, st.sign_reg, true, st.sz);
+    }
+    if (st.abs_reg >= 0) {
+        zv_load_lit(&b, st.abs_reg, st.is_f64 ? UINT64_C(0x7FFFFFFFFFFFFFFF) : UINT64_C(0x7FFFFFFF), st.sz);
+        if (plan->vectorizable) zv_broadcast(&b, st.abs_reg, st.abs_reg, true, st.sz);
+    }
+    for (int k = 0; k < st.n_lit_hoist; k++) {
+        zv_load_lit(&b, st.lit_regs[k], st.lit_vals[k], st.sz);
+        if (plan->vectorizable) zv_broadcast(&b, st.lit_regs[k], st.lit_regs[k], true, st.sz);
+    }
+
+    if (plan->vectorizable) {
+        zg_cmp_r64_imm(&b, 2, lanes);
+        int j_skip_v = zg_jcc_rel32(&b, 0x0C);
+        int lbl_v = b.len;
+        if (!zloop_emit_vec_chunk(&b, &st, need_out_snap)) return false;
+        for (int a = 0; a < plan->n_inputs; a++) {
+            if (!plan->input_uniform[a]) zg_add_r64_imm(&b, A512_IN_GPREGS[a], lanes * elem_bytes);
+        }
+        zg_add_r64_imm(&b, 6, 64);
+        zg_sub_r64_imm(&b, 2, lanes);
+        zg_cmp_r64_imm(&b, 2, lanes);
+        zpatch_rel32(&b, zg_jcc_rel32(&b, 0x0D), lbl_v);
+        zpatch_rel32(&b, j_skip_v, b.len);
+    }
+
+    zg_test_rr(&b, 1, 2, 2);
+    int j_skip_sc = zg_jcc_rel32(&b, 0x0E);
+    int lbl_sc = b.len;
+    if (!zloop_emit_scalar_lane(&b, &st, 0, false)) return false;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) zg_add_r64_imm(&b, A512_IN_GPREGS[a], elem_bytes);
+    }
+    zg_add_r64_imm(&b, 6, elem_bytes);
+    zg_sub_r64_imm(&b, 2, 1);
+    zpatch_rel32(&b, zg_jcc_rel32(&b, 0x05), lbl_sc);
+
+    int lbl_done = b.len;
+    zpatch_rel32(&b, j_zero, lbl_done);
+    zpatch_rel32(&b, j_skip_sc, lbl_done);
+    zg_mov_r32_imm(&b, 0, 0);
+    int j_epi1 = zg_jmp_rel32(&b);
+
+    zpatch_rel32(&b, j_neg, b.len);
+    z8(&b, 0xB8); z32(&b, 0xFFFFFFFFU);
+    int j_epi2 = zg_jmp_rel32(&b);
+
+    zpatch_rel32(&b, j_masked, b.len);
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) zg_load_r64_disp(&b, A512_IN_GPREGS[a], 7, plan->input_vars[a] * 8);
+    }
+    if (st.sign_reg >= 0) zv_load_lit(&b, st.sign_reg, st.is_f64 ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000), st.sz);
+    if (st.abs_reg >= 0) zv_load_lit(&b, st.abs_reg, st.is_f64 ? UINT64_C(0x7FFFFFFFFFFFFFFF) : UINT64_C(0x7FFFFFFF), st.sz);
+    for (int k = 0; k < st.n_lit_hoist; k++) zv_load_lit(&b, st.lit_regs[k], st.lit_vals[k], st.sz);
+    zg_mov_r64_imm(&b, 11, 0);
+    int lbl_ml = b.len;
+    zg_load_u8_sib(&b, 0, 5, 11);
+    zg_test_rr(&b, 0, 0, 0);
+    int j_mskip = zg_jcc_rel32(&b, 0x04);
+    if (!zloop_emit_scalar_lane(&b, &st, 11, true)) return false;
+    zpatch_rel32(&b, j_mskip, b.len);
+    zg_add_r64_imm(&b, 11, 1);
+    zg_cmp_r64_rr(&b, 11, 2);
+    zpatch_rel32(&b, zg_jcc_rel32(&b, 0x0C), lbl_ml);
+    zg_mov_r32_imm(&b, 0, 0);
+
+    int lbl_epi = b.len;
+    zpatch_rel32(&b, j_epi1, lbl_epi);
+    zpatch_rel32(&b, j_epi2, lbl_epi);
+    z8(&b, 0xC5); z8(&b, 0xF8); z8(&b, 0x77);
+#if defined(_WIN32) || defined(_WIN64)
+    zg_pop(&b, 6); zg_pop(&b, 7);
+#endif
+    zg_pop(&b, 15); zg_pop(&b, 14); zg_pop(&b, 13); zg_pop(&b, 12); zg_pop(&b, 3); zg_pop(&b, 5);
+    z8(&b, 0xC3);
+
+    if (b.overflow) return false;
+    size_t code_bytes = (size_t)b.len, alloc_size = 0;
+    void *mem = a512_alloc_exec(b.buf, code_bytes, &alloc_size);
+    if (!mem) return false;
+
+    p->jit_simd_mem = mem;
+    p->jit_simd_mem_size = alloc_size;
+    p->jit_simd_fn = (me_dsl_jit_kernel_fn)mem;
+    p->jit_kernel_fn = p->jit_simd_fn;
+    dsl_tracef("menudet jit avx512 loop fused: dtype=%s vec=%d locals=%d nodes=%d bytes=%zu",
+               st.is_f64 ? "double" : "float", plan->vectorizable ? 1 : 0,
+               plan->n_locals, plan->n_nodes, code_bytes);
+    return true;
+}
+
 #else
 typedef int dsl_menudet_avx512_unused_;
 #endif

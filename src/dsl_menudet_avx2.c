@@ -1581,6 +1581,488 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     return true;
 }
 
+static void g_add_r64_rr(x64_buf *b, int dst, int src) {
+    emit_rex(b, 1, src, 0, dst);
+    e8(b, 0x01);
+    emit_modrm_rr(b, src, dst);
+}
+static void v_fp_and(x64_buf *b, int dst, int vn, int vm, int sz) {
+    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, vn, dst, 0, vm);
+    e8(b, 0x54);
+    emit_modrm_rr(b, dst, vm);
+}
+static void v_fp_andn(x64_buf *b, int dst, int vn, int vm, int sz) {
+    /* dst = (~vn) & vm */
+    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, vn, dst, 0, vm);
+    e8(b, 0x55);
+    emit_modrm_rr(b, dst, vm);
+}
+static void v_fp_mov(x64_buf *b, int dst, int src, int sz) {
+    if (dst == src) return;
+    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, src, dst, 0, src); /* vorps/pd dst, src, src */
+    e8(b, 0x56);
+    emit_modrm_rr(b, dst, src);
+}
+static void v_movmsk_to_eax(x64_buf *b, int src, int sz) {
+    emit_vex3(b, 1, 0, 1, sz == 3 ? 1 : 0, 0, 0, 0, src); /* vmovmskps/pd eax, ymm */
+    e8(b, 0x50);
+    emit_modrm_rr(b, 0, src);
+}
+static void v_cvtsi64_to_fp(x64_buf *b, int dst, int gp_src, int sz) {
+    emit_vex3(b, 1, 1, 0, sz == 3 ? 3 : 2, dst, dst, 0, gp_src); /* vcvtsi2sd/ss */
+    e8(b, 0x2A);
+    emit_modrm_rr(b, dst, gp_src);
+}
+
+typedef struct {
+    const pj_loop_plan *plan;
+    int sz;
+    int is_f64;
+    int loc_reg[ME_PJ_LOOP_MAX_LOCALS];
+    int in_reg[ME_PJ_LOOP_MAX_INPUTS];
+    int active_reg;
+    int out_reg;
+    int sign_reg;
+    int abs_reg;
+    int n_lit_hoist;
+    uint64_t lit_vals[4];
+    int lit_regs[4];
+    uint32_t tmp_pool_mask;
+} a2_loop_state;
+
+static int a2l_alloc_tmp(a2_loop_state *st) {
+    for (int i = 0; i < AVX2_MAX_YMM; i++) {
+        if (st->tmp_pool_mask & (1U << i)) {
+            st->tmp_pool_mask &= ~(1U << i);
+            return i;
+        }
+    }
+    return -1;
+}
+static void a2l_free_tmp(a2_loop_state *st, int r) {
+    if (r >= 0 && r < AVX2_MAX_YMM) st->tmp_pool_mask |= (1U << r);
+}
+
+static int a2l_eval_expr(x64_buf *b, a2_loop_state *st, int idx, bool vec, bool *out_is_tmp) {
+    const pj_loop_node *n = &st->plan->nodes[idx];
+    *out_is_tmp = false;
+    if (n->kind == PJ_LOOP_NODE_LOCAL) return st->loc_reg[n->idx];
+    if (n->kind == PJ_LOOP_NODE_VAR) return st->in_reg[n->idx];
+    if (n->kind == PJ_LOOP_NODE_LITERAL) {
+        for (int k = 0; k < st->n_lit_hoist; k++) {
+            if (st->lit_vals[k] == n->lit_bits) return st->lit_regs[k];
+        }
+        int r = a2l_alloc_tmp(st);
+        if (r < 0) return -1;
+        v_load_lit_to_reg(b, r, n->lit_bits, true, st->sz);
+        if (vec) v_broadcast(b, r, r, true, st->sz);
+        *out_is_tmp = true;
+        return r;
+    }
+    if (n->kind == PJ_LOOP_NODE_ITER) {
+        int r = a2l_alloc_tmp(st);
+        if (r < 0) return -1;
+        v_cvtsi64_to_fp(b, r, 12 /* r12 */, st->sz);
+        if (vec) v_broadcast(b, r, r, true, st->sz);
+        *out_is_tmp = true;
+        return r;
+    }
+    if (n->kind == PJ_LOOP_NODE_UNARY) {
+        bool lt = false;
+        int lr = a2l_eval_expr(b, st, n->left, vec, &lt);
+        if (lr < 0) return -1;
+        int dst = lt ? lr : a2l_alloc_tmp(st);
+        if (dst < 0) return -1;
+        if (n->op == 0) v_fp_neg(b, dst, lr, st->sign_reg, st->sz);
+        else if (n->op == 1) v_fp_abs(b, dst, lr, st->abs_reg, st->sz);
+        else v_fp_sqrt(b, dst, lr, st->sz, vec);
+        *out_is_tmp = true;
+        return dst;
+    }
+    if (n->kind == PJ_LOOP_NODE_BINARY) {
+        bool lt = false, rt = false;
+        int lr = a2l_eval_expr(b, st, n->left, vec, &lt);
+        int rr = a2l_eval_expr(b, st, n->right, vec, &rt);
+        if (lr < 0 || rr < 0) return -1;
+        int dst = lt ? lr : rt ? rr : a2l_alloc_tmp(st);
+        if (dst < 0) return -1;
+        v_fp_bin(b, n->op, dst, lr, rr, st->sz, vec);
+        if (lt && dst != lr) a2l_free_tmp(st, lr);
+        if (rt && dst != rr) a2l_free_tmp(st, rr);
+        *out_is_tmp = true;
+        return dst;
+    }
+    if (n->kind == PJ_LOOP_NODE_COMPARE) {
+        me_cmp_kind ck = (me_cmp_kind)n->op;
+        bool lt = false, rt = false;
+        int lr = a2l_eval_expr(b, st, n->left, vec, &lt);
+        int rr = a2l_eval_expr(b, st, n->right, vec, &rt);
+        if (lr < 0 || rr < 0) return -1;
+        if (!vec) {
+            int lhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? rr : lr;
+            int rhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? lr : rr;
+            emit_vex3(b, 1, 0, 0, st->sz == 3 ? 1 : 0, 0, lhs, 0, rhs);
+            e8(b, 0x2E); emit_modrm_rr(b, lhs, rhs); /* vucomiss/sd */
+            if (lt) a2l_free_tmp(st, lr);
+            if (rt) a2l_free_tmp(st, rr);
+            return ck;
+        }
+        int dst = a2l_alloc_tmp(st);
+        if (dst < 0) return -1;
+        emit_vex3(b, 1, 0, 1, st->sz == 3 ? 1 : 0, lr, dst, 0, rr);
+        e8(b, 0xC2); emit_modrm_rr(b, dst, rr); e8(b, (uint8_t)cmp_kind_to_avx_pred(ck));
+        if (lt) a2l_free_tmp(st, lr);
+        if (rt) a2l_free_tmp(st, rr);
+        *out_is_tmp = true;
+        return dst;
+    }
+    return -1;
+}
+
+static bool a2l_emit_scalar_lane(x64_buf *b, a2_loop_state *st, int idx_reg, bool indexed) {
+    const pj_loop_plan *plan = st->plan;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (plan->input_uniform[a]) {
+            g_load_r64_disp(b, 0, 7, plan->input_vars[a] * 8);
+            v_load_elem(b, st->in_reg[a], 0, st->sz, false, 0);
+        } else {
+            v_load_elem(b, st->in_reg[a], AVX2_IN_GPREGS[a], st->sz, indexed, idx_reg);
+        }
+    }
+    for (int i = 0; i < plan->n_init; i++) {
+        bool t = false;
+        int r = a2l_eval_expr(b, st, plan->init[i].expr_node, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->init[i].local_idx];
+        if (r != dst) v_fp_mov(b, dst, r, st->sz);
+        if (t) a2l_free_tmp(st, r);
+    }
+    g_mov_r64_imm(b, 12, (uint64_t)plan->start);
+    g_mov_r64_imm(b, 13, (uint64_t)plan->stop);
+    g_mov_r64_imm(b, 14, (uint64_t)plan->step);
+    int lbl_l = b->len;
+    int j_brk = -1;
+    if (plan->has_break) {
+        bool t = false;
+        int ck = a2l_eval_expr(b, st, plan->break_cond, false, &t);
+        if (ck < 0) return false;
+        int j_nobrk = -1;
+        if (ck == ME_CMP_EQ) {
+            e8(b, 0x0F); e8(b, 0x94); e8(b, 0xC0); /* sete al */
+            e8(b, 0x0F); e8(b, 0x9B); e8(b, 0xC4); /* setnp ah */
+            e8(b, 0x20); e8(b, 0xE0);              /* and al, ah */
+            e8(b, 0x84); e8(b, 0xC0);              /* test al, al */
+            j_nobrk = g_jcc_rel32(b, 0x04);
+        } else if (ck == ME_CMP_NE) {
+            e8(b, 0x0F); e8(b, 0x95); e8(b, 0xC0); /* setne al */
+            e8(b, 0x0F); e8(b, 0x9A); e8(b, 0xC4); /* setp ah */
+            e8(b, 0x08); e8(b, 0xE0);              /* or al, ah */
+            e8(b, 0x84); e8(b, 0xC0);              /* test al, al */
+            j_nobrk = g_jcc_rel32(b, 0x04);
+        } else if (ck == ME_CMP_GT || ck == ME_CMP_LT) {
+            j_nobrk = g_jcc_rel32(b, 0x06); /* jbe (false if <= or NaN) */
+        } else {
+            j_nobrk = g_jcc_rel32(b, 0x02); /* jb (false if < or NaN) */
+        }
+        for (int j = 0; j < plan->n_break_assign; j++) {
+            bool bt = false;
+            int br = a2l_eval_expr(b, st, plan->break_assign[j].expr_node, false, &bt);
+            if (br < 0) return false;
+            int dst = st->loc_reg[plan->break_assign[j].local_idx];
+            if (br != dst) v_fp_mov(b, dst, br, st->sz);
+            if (bt) a2l_free_tmp(st, br);
+        }
+        j_brk = g_jmp_rel32(b);
+        patch_rel32(b, j_nobrk, b->len);
+    }
+    for (int i = 0; i < plan->n_body; i++) {
+        bool t = false;
+        int r = a2l_eval_expr(b, st, plan->body[i].expr_node, false, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->body[i].local_idx];
+        if (r != dst) v_fp_mov(b, dst, r, st->sz);
+        if (t) a2l_free_tmp(st, r);
+    }
+    g_add_r64_rr(b, 12, 14);
+    g_cmp_r64_rr(b, 12, 13);
+    patch_rel32(b, g_jcc_rel32(b, plan->step > 0 ? 0x0C : 0x0F), lbl_l);
+    if (j_brk >= 0) patch_rel32(b, j_brk, b->len);
+    bool rt = false;
+    int rr = a2l_eval_expr(b, st, plan->ret_node, false, &rt);
+    if (rr < 0) return false;
+    v_store_elem(b, rr, 6, st->sz, indexed, idx_reg);
+    if (rt) a2l_free_tmp(st, rr);
+    return true;
+}
+
+static bool a2l_emit_vec_chunk(x64_buf *b, a2_loop_state *st, bool need_out_snap) {
+    const pj_loop_plan *plan = st->plan;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (plan->input_uniform[a]) {
+            g_load_r64_disp(b, 0, 7, plan->input_vars[a] * 8);
+            v_load_elem(b, st->in_reg[a], 0, st->sz, false, 0);
+            v_broadcast(b, st->in_reg[a], st->in_reg[a], true, st->sz);
+        } else {
+            v_load_ymm_disp(b, st->in_reg[a], AVX2_IN_GPREGS[a], 0);
+        }
+    }
+    if (plan->has_break) v_pcmpeq_allones(b, st->active_reg);
+    for (int i = 0; i < plan->n_init; i++) {
+        bool t = false;
+        int r = a2l_eval_expr(b, st, plan->init[i].expr_node, true, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->init[i].local_idx];
+        if (r != dst) v_fp_mov(b, dst, r, st->sz);
+        if (t) a2l_free_tmp(st, r);
+    }
+    g_mov_r64_imm(b, 12, (uint64_t)plan->start);
+    g_mov_r64_imm(b, 13, (uint64_t)plan->stop);
+    g_mov_r64_imm(b, 14, (uint64_t)plan->step);
+    int lbl_l = b->len;
+    int j_all_done = -1;
+    if (plan->has_break) {
+        bool ct = false;
+        int cond = a2l_eval_expr(b, st, plan->break_cond, true, &ct);
+        if (cond < 0) return false;
+        v_fp_and(b, cond, cond, st->active_reg, st->sz);
+        v_movmsk_to_eax(b, cond, st->sz);
+        g_test_rr(b, 0, 0, 0);
+        int j_no_esc = g_jcc_rel32(b, 0x04);
+        for (int j = 0; j < plan->n_break_assign; j++) {
+            bool bt = false;
+            int br = a2l_eval_expr(b, st, plan->break_assign[j].expr_node, true, &bt);
+            if (br < 0) return false;
+            int dst = st->loc_reg[plan->break_assign[j].local_idx];
+            v_blendv(b, dst, br, dst, cond, true, st->sz);
+            if (bt) a2l_free_tmp(st, br);
+        }
+        if (need_out_snap) {
+            bool rt = false;
+            int rr = a2l_eval_expr(b, st, plan->ret_node, true, &rt);
+            if (rr < 0) return false;
+            v_blendv(b, st->out_reg, rr, st->out_reg, cond, true, st->sz);
+            if (rt) a2l_free_tmp(st, rr);
+        }
+        v_fp_andn(b, st->active_reg, cond, st->active_reg, st->sz);
+        if (ct) a2l_free_tmp(st, cond);
+        v_movmsk_to_eax(b, st->active_reg, st->sz);
+        g_test_rr(b, 0, 0, 0);
+        j_all_done = g_jcc_rel32(b, 0x04);
+        for (int j = 0; j < plan->n_locals; j++) {
+            if (plan->local_written_in_body & (1U << j)) {
+                v_fp_and(b, st->loc_reg[j], st->loc_reg[j], st->active_reg, st->sz);
+            }
+        }
+        for (int a = 0; a < plan->n_inputs; a++) {
+            if (plan->input_used_in_body & (1U << a)) {
+                v_fp_and(b, st->in_reg[a], st->in_reg[a], st->active_reg, st->sz);
+            }
+        }
+        patch_rel32(b, j_no_esc, b->len);
+    }
+    for (int i = 0; i < plan->n_body; i++) {
+        bool t = false;
+        int r = a2l_eval_expr(b, st, plan->body[i].expr_node, true, &t);
+        if (r < 0) return false;
+        int dst = st->loc_reg[plan->body[i].local_idx];
+        if (r != dst) v_fp_mov(b, dst, r, st->sz);
+        if (t) a2l_free_tmp(st, r);
+    }
+    g_add_r64_rr(b, 12, 14);
+    g_cmp_r64_rr(b, 12, 13);
+    patch_rel32(b, g_jcc_rel32(b, plan->step > 0 ? 0x0C : 0x0F), lbl_l);
+    if (j_all_done >= 0) patch_rel32(b, j_all_done, b->len);
+
+    bool rt = false;
+    int rr = a2l_eval_expr(b, st, plan->ret_node, true, &rt);
+    if (rr < 0) return false;
+    if (need_out_snap) {
+        v_blendv(b, st->out_reg, rr, st->out_reg, st->active_reg, true, st->sz);
+        v_store_ymm_disp(b, 6, 0, st->out_reg);
+    } else {
+        v_store_ymm_disp(b, 6, 0, rr);
+    }
+    if (rt) a2l_free_tmp(st, rr);
+    return true;
+}
+
+bool dsl_menudet_try_emit_loop_simd(me_dsl_compiled_program *p, const pj_loop_plan *plan) {
+    if (!p || !plan) return false;
+    if (dsl_menudet_try_emit_loop_avx512(p, plan)) return true;
+    if (!dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX2_FUSED") ||
+        !dsl_menudet_simd_env_enabled("ME_DSL_JIT_LOOP_FUSED")) return false;
+    if (!cpu_has_avx2()) return false;
+    if (plan->dtype != ME_FLOAT32 && plan->dtype != ME_FLOAT64) return false;
+
+    bool need_sign = false, need_abs = false;
+    for (int i = 0; i < plan->n_nodes; i++) {
+        if (plan->nodes[i].kind == PJ_LOOP_NODE_UNARY) {
+            if (plan->nodes[i].op == 0) need_sign = true;
+            else if (plan->nodes[i].op == 1) need_abs = true;
+        }
+    }
+
+    a2_loop_state st = {0};
+    st.plan = plan;
+    st.is_f64 = (plan->dtype == ME_FLOAT64) ? 1 : 0;
+    st.sz = st.is_f64 ? 3 : 2;
+    st.active_reg = st.out_reg = st.sign_reg = st.abs_reg = -1;
+    int next_r = 0;
+    if (need_sign) st.sign_reg = next_r++;
+    if (need_abs) st.abs_reg = next_r++;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (next_r >= AVX2_MAX_YMM) return false;
+        st.in_reg[a] = next_r++;
+    }
+    for (int j = 0; j < plan->n_locals; j++) {
+        if (next_r >= AVX2_MAX_YMM) return false;
+        st.loc_reg[j] = next_r++;
+    }
+    bool ret_is_safe_local = (plan->nodes[plan->ret_node].kind == PJ_LOOP_NODE_LOCAL) &&
+                             !(plan->local_written_in_body & (1U << plan->nodes[plan->ret_node].idx));
+    bool need_out_snap = plan->vectorizable && plan->has_break && (plan->local_written_in_body != 0) &&
+                         !ret_is_safe_local;
+    if (plan->vectorizable && plan->has_break) {
+        if (next_r >= AVX2_MAX_YMM) return false;
+        st.active_reg = next_r++;
+    }
+    if (need_out_snap) {
+        if (next_r >= AVX2_MAX_YMM) return false;
+        st.out_reg = next_r++;
+    }
+    int max_lit = (AVX2_MAX_YMM - next_r >= 7) ? 2 : (AVX2_MAX_YMM - next_r >= 5) ? 1 : 0;
+    for (int i = 0; i < plan->n_nodes && st.n_lit_hoist < max_lit; i++) {
+        if (plan->nodes[i].kind != PJ_LOOP_NODE_LITERAL) continue;
+        uint64_t bits = plan->nodes[i].lit_bits;
+        bool seen = false;
+        for (int k = 0; k < st.n_lit_hoist; k++) if (st.lit_vals[k] == bits) seen = true;
+        if (!seen) { st.lit_vals[st.n_lit_hoist] = bits; st.lit_regs[st.n_lit_hoist++] = next_r++; }
+    }
+    if (AVX2_MAX_YMM - next_r < 3) return false;
+    st.tmp_pool_mask = ((1U << AVX2_MAX_YMM) - 1U) & ~((1U << next_r) - 1U);
+
+    int lanes = st.is_f64 ? 4 : 8;
+    int elem_bytes = st.is_f64 ? 8 : 4;
+
+    x64_buf b = {0};
+    g_push(&b, 5); g_push(&b, 3); g_push(&b, 12); g_push(&b, 13); g_push(&b, 14); g_push(&b, 15);
+#if defined(_WIN32) || defined(_WIN64)
+    g_push(&b, 7); g_push(&b, 6);
+    g_sub_r64_imm(&b, 4, 160);
+    for (int xr = 6; xr < 16; xr++) {
+        emit_vex3(&b, 1, 0, 0, 2, 0, xr, 0, 4);
+        e8(&b, 0x7F); emit_modrm_disp(&b, xr, 4, (xr - 6) * 16);
+    }
+    g_mov_rr(&b, 7, 1); g_mov_rr(&b, 6, 2); g_mov_rr(&b, 2, 8);
+#endif
+    g_test_rr(&b, 1, 2, 2);
+    int j_neg = g_jcc_rel32(&b, 0x0C);
+    int j_zero = g_jcc_rel32(&b, 0x04);
+    g_load_r64_disp(&b, 5, 7, p->n_inputs * 8);
+    g_test_rr(&b, 1, 5, 5);
+    int j_masked = g_jcc_rel32(&b, 0x05);
+
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) g_load_r64_disp(&b, AVX2_IN_GPREGS[a], 7, plan->input_vars[a] * 8);
+    }
+    if (st.sign_reg >= 0) {
+        v_load_lit_to_reg(&b, st.sign_reg, st.is_f64 ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000), true, st.sz);
+        if (plan->vectorizable) v_broadcast(&b, st.sign_reg, st.sign_reg, true, st.sz);
+    }
+    if (st.abs_reg >= 0) {
+        v_load_lit_to_reg(&b, st.abs_reg, st.is_f64 ? UINT64_C(0x7FFFFFFFFFFFFFFF) : UINT64_C(0x7FFFFFFF), true, st.sz);
+        if (plan->vectorizable) v_broadcast(&b, st.abs_reg, st.abs_reg, true, st.sz);
+    }
+    for (int k = 0; k < st.n_lit_hoist; k++) {
+        v_load_lit_to_reg(&b, st.lit_regs[k], st.lit_vals[k], true, st.sz);
+        if (plan->vectorizable) v_broadcast(&b, st.lit_regs[k], st.lit_regs[k], true, st.sz);
+    }
+
+    if (plan->vectorizable) {
+        g_cmp_r64_imm(&b, 2, lanes);
+        int j_skip_v = g_jcc_rel32(&b, 0x0C);
+        int lbl_v = b.len;
+        if (!a2l_emit_vec_chunk(&b, &st, need_out_snap)) return false;
+        for (int a = 0; a < plan->n_inputs; a++) {
+            if (!plan->input_uniform[a]) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], lanes * elem_bytes);
+        }
+        g_add_r64_imm(&b, 6, 32);
+        g_sub_r64_imm(&b, 2, lanes);
+        g_cmp_r64_imm(&b, 2, lanes);
+        patch_rel32(&b, g_jcc_rel32(&b, 0x0D), lbl_v);
+        patch_rel32(&b, j_skip_v, b.len);
+    }
+
+    g_test_rr(&b, 1, 2, 2);
+    int j_skip_sc = g_jcc_rel32(&b, 0x0E);
+    int lbl_sc = b.len;
+    if (!a2l_emit_scalar_lane(&b, &st, 0, false)) return false;
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) g_add_r64_imm(&b, AVX2_IN_GPREGS[a], elem_bytes);
+    }
+    g_add_r64_imm(&b, 6, elem_bytes);
+    g_sub_r64_imm(&b, 2, 1);
+    patch_rel32(&b, g_jcc_rel32(&b, 0x05), lbl_sc);
+
+    int lbl_done = b.len;
+    patch_rel32(&b, j_zero, lbl_done);
+    patch_rel32(&b, j_skip_sc, lbl_done);
+    g_mov_r32_imm(&b, 0, 0);
+    int j_epi1 = g_jmp_rel32(&b);
+
+    patch_rel32(&b, j_neg, b.len);
+    e8(&b, 0xB8); e32(&b, 0xFFFFFFFFU);
+    int j_epi2 = g_jmp_rel32(&b);
+
+    patch_rel32(&b, j_masked, b.len);
+    for (int a = 0; a < plan->n_inputs; a++) {
+        if (!plan->input_uniform[a]) g_load_r64_disp(&b, AVX2_IN_GPREGS[a], 7, plan->input_vars[a] * 8);
+    }
+    if (st.sign_reg >= 0) v_load_lit_to_reg(&b, st.sign_reg, st.is_f64 ? UINT64_C(0x8000000000000000) : UINT64_C(0x80000000), true, st.sz);
+    if (st.abs_reg >= 0) v_load_lit_to_reg(&b, st.abs_reg, st.is_f64 ? UINT64_C(0x7FFFFFFFFFFFFFFF) : UINT64_C(0x7FFFFFFF), true, st.sz);
+    for (int k = 0; k < st.n_lit_hoist; k++) v_load_lit_to_reg(&b, st.lit_regs[k], st.lit_vals[k], true, st.sz);
+    g_mov_r64_imm(&b, 11, 0);
+    int lbl_ml = b.len;
+    g_load_u8_sib(&b, 0, 5, 11);
+    g_test_rr(&b, 0, 0, 0);
+    int j_mskip = g_jcc_rel32(&b, 0x04);
+    if (!a2l_emit_scalar_lane(&b, &st, 11, true)) return false;
+    patch_rel32(&b, j_mskip, b.len);
+    g_add_r64_imm(&b, 11, 1);
+    g_cmp_r64_rr(&b, 11, 2);
+    patch_rel32(&b, g_jcc_rel32(&b, 0x0C), lbl_ml);
+    g_mov_r32_imm(&b, 0, 0);
+
+    int lbl_epi = b.len;
+    patch_rel32(&b, j_epi1, lbl_epi);
+    patch_rel32(&b, j_epi2, lbl_epi);
+    e8(&b, 0xC5); e8(&b, 0xF8); e8(&b, 0x77);
+#if defined(_WIN32) || defined(_WIN64)
+    for (int xr = 6; xr < 16; xr++) {
+        emit_vex3(&b, 1, 0, 0, 2, 0, xr, 0, 4);
+        e8(&b, 0x6F); emit_modrm_disp(&b, xr, 4, (xr - 6) * 16);
+    }
+    g_add_r64_imm(&b, 4, 160);
+    g_pop(&b, 6); g_pop(&b, 7);
+#endif
+    g_pop(&b, 15); g_pop(&b, 14); g_pop(&b, 13); g_pop(&b, 12); g_pop(&b, 3); g_pop(&b, 5);
+    e8(&b, 0xC3);
+
+    if (b.overflow) return false;
+    size_t code_bytes = (size_t)b.len, alloc_size = 0;
+    void *mem = alloc_exec_mem(b.buf, code_bytes, &alloc_size);
+    if (!mem) return false;
+
+    p->jit_simd_mem = mem;
+    p->jit_simd_mem_size = alloc_size;
+    p->jit_simd_fn = (me_dsl_jit_kernel_fn)mem;
+    p->jit_kernel_fn = p->jit_simd_fn;
+    dsl_tracef("menudet jit avx2 loop fused: dtype=%s vec=%d locals=%d nodes=%d bytes=%zu",
+               st.is_f64 ? "double" : "float", plan->vectorizable ? 1 : 0,
+               plan->n_locals, plan->n_nodes, code_bytes);
+    return true;
+}
+
 bool dsl_menudet_emit_subdag_simd(const me_dsl_compiled_program *p,
                                   const pj_arith_dag *dag,
                                   int n_stage_inputs,
