@@ -1488,8 +1488,13 @@ static bool pj_block(me_dsl_compiled_program *p, const me_dsl_compiled_block *bl
             bool ok;
             if (assignment) {
                 int index = p->local_var_indices[stmt->as.assign.local_slot];
-                ok = node->dtype == p->vars.dtypes[index] &&
+                me_dtype ldt = p->vars.dtypes[index];
+                ok = node->dtype == ldt &&
                     pj_append(s,"local_%d = %s; PJ_STATUS_CHECK();\n",index,value);
+                if (ok && pj_float(ldt) && p->compiler != ME_DSL_COMPILER_LIBTCC) {
+                    ok = pj_append(s,"{ volatile %s pj_fp_obs = local_%d; (void)pj_fp_obs; }\n",
+                                   pj_type(ldt), index);
+                }
                 defined[index] = true;
             }
             else if (constants && constants->scalar_phase) {
@@ -1664,6 +1669,10 @@ static bool pj_block(me_dsl_compiled_program *p, const me_dsl_compiled_block *bl
                                     return pj_append(s,"; goto pj_lane_done;\n");
                                 }
                                 if (!pj_append(s,";\n")) return false;
+                                if (pj_float(p->vars.dtypes[target_idx]) && p->compiler != ME_DSL_COMPILER_LIBTCC) {
+                                    if (!pj_append(s,"{ volatile %s pj_fp_obs = local_%d; (void)pj_fp_obs; }\n",
+                                                   pj_type(p->vars.dtypes[target_idx]), target_idx)) return false;
+                                }
                                 continue;
                             }
                         }
@@ -2906,13 +2915,12 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
             continue;
         }
         /* A dead floating-point assignment can still raise observable FP
-         * flags. Force the store on optimizing host compilers; MiniCC does
-         * not perform dead-store elimination. */
+         * flags. On optimizing host compilers, keep locals non-volatile so
+         * loop-carried values stay in registers and emit a volatile sink on
+         * each assignment instead; MiniCC does not eliminate dead stores. */
         me_dtype dtype = p->vars.dtypes[index];
-        const char *qualifier = (pj_float(dtype) && p->compiler != ME_DSL_COMPILER_LIBTCC) ?
-            "volatile " : "";
         if (!pj_type(dtype) ||
-            !pj_append(&body,"%s%s local_%d;\n",qualifier,pj_type(dtype),index)) {
+            !pj_append(&body,"%s local_%d;\n",pj_type(dtype),index)) {
             free(body.text);
             dsl_tracef("menudet jit ineligible: local declaration");
             return;
@@ -3264,7 +3272,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
         : "";
 
     int used = snprintf(source,capacity,
-        "/* menudet-1.1 lowering-r34 integral-math arith-bridge abi-r12 */\n"
+        "/* menudet-1.1 lowering-r35 integral-math arith-bridge abi-r12 */\n"
         "#if defined(__INT64_TYPE__) && defined(__SIZE_TYPE__)\n"
         "typedef signed char int8_t;\n"
         "typedef short int16_t;\n"

@@ -4,9 +4,17 @@
 **********************************************************************/
 #undef NDEBUG
 #include <assert.h>
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -385,6 +393,24 @@ typedef struct {
     const float *ref;
 } thread_ctx;
 
+#if defined(_WIN32)
+static DWORD WINAPI thread_worker(LPVOID arg) {
+    thread_ctx *ctx = (thread_ctx *)arg;
+    float *out = malloc(ctx->n * sizeof(float));
+    assert(out);
+    me_buffer bin = {ctx->x, ctx->n * sizeof(float)};
+    me_mut_buffer bout = {out, ctx->n * sizeof(float)};
+    me_block blk = ME_BLOCK_INITIALIZER;
+    blk.nitems = ctx->n;
+    for (int iter = 0; iter < 500; iter++) {
+        me_error err = {0};
+        assert(me_eval_block(ctx->k, &bin, 1, bout, &blk, NULL, &err) == ME_SUCCESS);
+        assert(memcmp(out, ctx->ref, ctx->n * sizeof(float)) == 0);
+    }
+    free(out);
+    return 0;
+}
+#else
 static void *thread_worker(void *arg) {
     thread_ctx *ctx = (thread_ctx *)arg;
     float *out = malloc(ctx->n * sizeof(float));
@@ -401,6 +427,7 @@ static void *thread_worker(void *arg) {
     free(out);
     return NULL;
 }
+#endif
 
 static void check_multithreaded(void) {
     const size_t n = 1025;
@@ -427,13 +454,24 @@ static void check_multithreaded(void) {
     me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
     me_run_options r_ref = ME_RUN_OPTIONS_INITIALIZER; r_ref.execution = ME_RUN_INTERPRET;
     assert(me_eval_block(k, &bin, 1, (me_mut_buffer){ref, n * sizeof(float)}, &blk, &r_ref, &err) == ME_SUCCESS);
-    pthread_t th[4];
     thread_ctx ctx[4];
+#if defined(_WIN32)
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) {
+        ctx[i] = (thread_ctx){k, i, n, x, ref};
+        th[i] = CreateThread(NULL, 0, thread_worker, &ctx[i], 0, NULL);
+        assert(th[i] != NULL);
+    }
+    assert(WaitForMultipleObjects(4, th, TRUE, INFINITE) == WAIT_OBJECT_0);
+    for (int i = 0; i < 4; i++) assert(CloseHandle(th[i]));
+#else
+    pthread_t th[4];
     for (int i = 0; i < 4; i++) {
         ctx[i] = (thread_ctx){k, i, n, x, ref};
         assert(pthread_create(&th[i], NULL, thread_worker, &ctx[i]) == 0);
     }
     for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+#endif
     free(x); free(ref);
     me_kernel_free(k);
 }
@@ -617,6 +655,91 @@ static void check_integer_ops(void) {
     }
 }
 
+static void check_cc_loop_and_dead_fp_flags(void) {
+#if defined(FE_DIVBYZERO) && defined(FE_INVALID)
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_REQUIRE_JIT;
+    opts.jit_compiler = ME_COMPILER_CC;
+    opts.fp_mode = ME_FP_STRICT;
+    opts.inherit_environment = false;
+
+    const char *dead_cases[2] = {
+        "def k(x):\n    t = float32(1.0) / float32(0.0)\n    t = x\n    return t\n",
+        "def k(x):\n    t = float32(0.0) / float32(0.0)\n    t = x\n    return t\n"
+    };
+    const int expected_flags[2] = {FE_DIVBYZERO, FE_INVALID};
+    float x_in[4] = {1.0f, -2.5f, 3.25f, 0.0f};
+    float out[4] = {0};
+    me_input_spec in_x = {"x", ME_FLOAT32, 0};
+    me_signature sig_x = ME_SIGNATURE_INITIALIZER;
+    sig_x.inputs = &in_x; sig_x.ninputs = 1;
+    sig_x.output_dtype = ME_FLOAT32; sig_x.cardinality = ME_ELEMENTWISE;
+    me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = 4;
+
+    for (int ci = 0; ci < 2; ci++) {
+        me_kernel *k = NULL;
+        me_error err = {0};
+        me_status st = me_prepare_menudet("0.2", dead_cases[ci], &sig_x, &opts, &k, &err);
+        if (st == ME_ERR_UNSUPPORTED) {
+            return; /* No host C compiler available in this environment. */
+        }
+        assert(st == ME_SUCCESS && k);
+        me_buffer bin = {x_in, sizeof(x_in)};
+        me_mut_buffer bout = {out, sizeof(out)};
+        /* Test both the API contract (caller FP flags preserved) and the
+         * compiled kernel itself (dead float assignment still raises flags). */
+        assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+        assert(me_eval_block(k, &bin, 1, bout, &blk, NULL, &err) == ME_SUCCESS);
+        assert(fetestexcept(FE_ALL_EXCEPT) == 0);
+        assert(memcmp(out, x_in, sizeof(x_in)) == 0);
+        assert(k->program->jit_kernel_fn != NULL);
+        const void *raw_in[2] = {x_in, NULL};
+        memset(out, 0, sizeof(out));
+        assert(feclearexcept(FE_ALL_EXCEPT) == 0);
+        assert(k->program->jit_kernel_fn(raw_in, out, 4) == 0);
+        int flags = fetestexcept(expected_flags[ci]);
+        assert(flags == expected_flags[ci]);
+        assert(memcmp(out, x_in, sizeof(x_in)) == 0);
+        me_kernel_free(k);
+    }
+
+    const char *mandel_src =
+        "def mandelbrot(cr, ci):\n"
+        "    zr = float32(0.0)\n"
+        "    zi = float32(0.0)\n"
+        "    escape_iter = float32(100.0)\n"
+        "    for i in range(100):\n"
+        "        if zr * zr + zi * zi > float32(4.0):\n"
+        "            escape_iter = float32(i)\n"
+        "            break\n"
+        "        zr_new = zr * zr - zi * zi + cr\n"
+        "        zi = float32(2.0) * zr * zi + ci\n"
+        "        zr = zr_new\n"
+        "    return escape_iter\n";
+    float cr[16], ci_v[16], m_out[16], m_ref[16];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            cr[y * 4 + x] = -2.0f + 2.6f * (float)x / 3.0f;
+            ci_v[y * 4 + x] = 1.1f - 2.2f * (float)y / 3.0f;
+        }
+    }
+    me_input_spec ins_m[2] = {{"cr", ME_FLOAT32, 0}, {"ci", ME_FLOAT32, 0}};
+    me_signature sig_m = ME_SIGNATURE_INITIALIZER;
+    sig_m.inputs = ins_m; sig_m.ninputs = 2;
+    sig_m.output_dtype = ME_FLOAT32; sig_m.cardinality = ME_ELEMENTWISE;
+    me_kernel *km = NULL;
+    me_error err = {0};
+    assert(me_prepare_menudet("0.2", mandel_src, &sig_m, &opts, &km, &err) == ME_SUCCESS && km);
+    me_buffer m_in[2] = {{cr, sizeof(cr)}, {ci_v, sizeof(ci_v)}};
+    me_block m_blk = ME_BLOCK_INITIALIZER; m_blk.nitems = 16;
+    me_run_options r_ref = ME_RUN_OPTIONS_INITIALIZER; r_ref.execution = ME_RUN_INTERPRET;
+    assert(me_eval_block(km, m_in, 2, (me_mut_buffer){m_ref, sizeof(m_ref)}, &m_blk, &r_ref, &err) == ME_SUCCESS);
+    assert(me_eval_block(km, m_in, 2, (me_mut_buffer){m_out, sizeof(m_out)}, &m_blk, NULL, &err) == ME_SUCCESS);
+    assert(memcmp(m_out, m_ref, sizeof(m_out)) == 0);
+    me_kernel_free(km);
+#endif
+}
+
 int main(void) {
     const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025};
     const char *ab[] = {"a", "b"};
@@ -692,6 +815,7 @@ int main(void) {
     check_float_compares();
     check_integer_ops();
     check_multithreaded();
+    check_cc_loop_and_dead_fp_flags();
     printf("test_dsl_menudet_neon: ALL PASSED\n");
     return 0;
 }

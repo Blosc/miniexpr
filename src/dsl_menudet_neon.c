@@ -10,7 +10,7 @@
 
 #include "dsl_menudet_simd.h"
 
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__) && !defined(_WIN32)
 
 #include <sys/mman.h>
 #include <unistd.h>
