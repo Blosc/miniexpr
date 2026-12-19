@@ -228,5 +228,106 @@ Confirmed via `ME_DSL_TRACE=1` that fused NEON / AVX2 fired on all 5 kernels (`i
 
 ## Notes & Remaining Optional Work
 
-- **MiniCC scalar loops (`mandelbrot`):** `cc` now matches AOT Clang/GCC on all 3 CPUs (`53–65 ns/elem`) via `store_only` FP-flag sinks; TCC stays at `224–422 ns/elem`. MiniCC itself (`../minicc.codeberg`) remains completely unmodified — improving TCC scalar loop register allocation is optional future work if TCC loop speed matters.
-- **Persistent optimized IR:** Not justified — total preparation including typing + DAG + fused SIMD emission is already **33–139 µs** (x86-64 AVX2) and **66–174 µs** (ARM64 NEON).
+- **MiniCC scalar loops (`mandelbrot`):** `cc` now matches AOT Clang/GCC on all 3 CPUs (`53–65 ns/elem`) via `store_only` FP-flag sinks; TCC stays at `224–422 ns/elem`. MiniCC itself (`../minicc.codeberg`) remains completely unmodified.
+- **Persistent optimized IR:** Not justified — total preparation including typing + DAG + fused SIMD emission is already **17–220 µs** across all architectures.
+
+---
+
+## Global Results — High-ROI Coverage Wins (Items 1–4) & Medium-ROI Architectural Wins (Items 5–7)
+
+Commits on branch `menudet-ir` (MiniCC `../minicc.codeberg` completely unmodified):
+- `96fdb52` — **Phase A (Items 1–3 + tuning):** `where` / branchless trailing `if-else` (`PJ_ARITH_NODE_SELECT`) with strict IEEE-754 short-circuit purity, hardware `sqrt`/`fabs`/`floating_abs`, all 6 signed/unsigned integer comparisons (`i8..u64`), bitwise `&|^~`, constant in-range shifts `<<`/`>>`, mixed-dtype `ARRAY_CONVERT`, AVX2 `unroll = 4`, NEON in-place child register reuse.
+- `05125d8` — **Phase B (Item 4):** `src/dsl_menudet_math_fuse.c` fusing NEON/AVX2/AVX-512 arithmetic stages with accelerated SIMD math calls (`Accelerate` / `SLEEF`) over 64-byte-aligned 1 KB L1D stack tiles (`ME_DSL_JIT_MATH_FUSED=0` kill switch).
+- `5966564` — **Phase C (Item 5):** `src/dsl_menudet_avx512.c` full 512-bit EVEX fused backend (32 ZMMs SysV / 22 caller-saved Win64, opmask `k1`, `vpmullq`, `vpsraq`, `vcvtudq2*`, CPUID/XCR0 gating, `ME_DSL_JIT_AVX512_FUSED=0` kill switch) + AVX2 `LE`/`GE` operand swap fix.
+- `30f9922` — **Phase D (Item 6):** Active-lane fused SIMD loop emitter for NEON (4/2-wide, quiet-on-qNaN `fcmeq+and+fcmgt/ge`), AVX2 (8/4-wide), and AVX-512 (16/8-wide, opmask `k2` + `vmovaps {k2}{z}`) with scalar early-exit fallback for non-zero-safe loops (`div`/`sqrt`) and exact `fp_status.flags` parity (`ME_DSL_JIT_LOOP_FUSED=0` kill switch).
+- `dd8589f` — **Phase E (Item 7):** Fused SIMD tile reductions (`block_sum`, `block_mean`, `block_prod`, `block_min`, `block_max`, `block_any`, `block_all`) reusing canonical reducers (`dsl_menudet_reduce.h`, `me_extrema_span`) with exact overflow checks, NaN payloads, and `-0.0` preservation (`ME_DSL_JIT_REDUCE_FUSED=0` kill switch).
+- `1c16bc2`, `963f47d` — `__EMSCRIPTEN__` guards for WASM32 builds and Windows UCRT `sNaN` `FE_INVALID` drop handling in `test_dsl_menudet_neon.c`.
+
+### Full Benchmark Suite (`n = 65,536`, `mandelbrot` `128×128 = 16,384`, median of 9 batches, `ns/elem` / prepare `µs`)
+
+#### Apple M4 Pro (ARM64 NEON + Accelerate)
+
+| Kernel | NEON Fused | Prep | TCC (`SIMD=0`) | Interp | Host `cc` | Prep `cc` |
+|---|---:|---:|---:|---:|---:|---:|
+| `add_f32` | **0.1101** | 91 µs | 0.0998 | 0.4353 | 0.1034 | 269,558 µs |
+| `horner3_f32` | **0.1236** | 113 µs | 0.4313 | 2.3706 | 0.0951 | 259,706 µs |
+| `deep_tree_f32` | **0.5478** | 146 µs | 12.1590 | 6.3217 | 0.5280 | 240,786 µs |
+| `locals_poly_f32` | **0.0724** | 96 µs | 0.2659 | 5.3327 | 0.3965 | 4,835 µs |
+| `add_f64` | **0.2206** | 39 µs | 0.2121 | 0.5185 | 0.2272 | 256,053 µs |
+| `deep_tree_f64` | **0.7947** | 138 µs | 10.9151 | 7.5577 | 0.7932 | 247,020 µs |
+| `mandelbrot_f32` | **19.2322** | 216 µs | 421.2433 | 9273.7701 | 64.3677 | 1,214 µs |
+| `mandelbrot_f64` | **35.2539** | 179 µs | 409.4055 | 9012.7380 | 64.6454 | 245,604 µs |
+| `where_clamp_f32` | **0.3860** | 109 µs | 4.3893 | 6.8481 | 0.9080 | 238,381 µs |
+| `sqrt_f32` | **0.1261** | 69 µs | 1.8551 | 1.8742 | 0.1278 | 243,224 µs |
+| `fabs_f32` | **0.1019** | 33 µs | 1.7590 | 1.4989 | 0.1021 | 251,686 µs |
+| `bitwise_sh_i32` | **0.1017** | 69 µs | 20.7244 | 135.3057 | 0.1109 | 241,239 µs |
+| `int_cmp_i32` | **0.0749** | 30 µs | 1.1158 | 0.6130 | 0.0741 | 243,211 µs |
+| `conv_i32_f32` | **0.1016** | 40 µs | 1.8837 | 1.1827 | 0.4937 | 236,222 µs |
+| `asin_bc_f32` (Accel) | **0.4665** | 44 µs | — | 2.1973 | — | — |
+| `exp_xx_f32` (Accel) | **0.4087** | 20 µs | — | 1.4570 | — | — |
+| `log_xx1_f32` (Accel) | **0.5337** | 49 µs | — | 1.5915 | — | — |
+| `asin_bc_f64` (Accel) | **1.1533** | 36 µs | — | 2.8875 | — | — |
+| `bsum_abc_f32` | **0.5814** | 60 µs | 3.2313 | 48.9794 | 0.5636 | 251,873 µs |
+| `bmin_ab_f32` | **0.1058** | 33 µs | 15.7448 | 31.7457 | 12.5308 | 246,645 µs |
+| `bmax_abs_f32` | **0.0860** | 26 µs | 16.3788 | 51.7329 | 12.3924 | 245,101 µs |
+
+#### AMD Ryzen 7 7800X3D (Zen 4, AVX-512 vs AVX2 vs TCC vs Interp vs `cc` + SLEEF)
+
+| Kernel | AVX-512 | Prep | AVX2 | Prep | TCC | Interp | Host `cc` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `add_f32` | **0.0853** | 136 µs | 0.0906 | 120 µs | 0.1147 | 0.1839 | 0.1114 |
+| `horner3_f32` | **0.0834** | 76 µs | 0.0870 | 72 µs | 0.3860 | 0.6725 | 0.1485 |
+| `deep_tree_f32` | **0.3118** | 106 µs | 0.3459 | 99 µs | 10.2002 | 2.0665 | 0.5053 |
+| `locals_poly_f32` | 0.0681 | 63 µs | **0.0649** | 59 µs | 0.3528 | 4.5595 | 0.4814 |
+| `add_f64` | **0.1885** | 28 µs | 0.1920 | 27 µs | 0.2529 | 0.3145 | 0.2276 |
+| `deep_tree_f64` | **0.6100** | 103 µs | 0.6800 | 92 µs | 10.5033 | 3.3130 | 0.9212 |
+| `mandelbrot_f32` | **7.9338** | 220 µs | 12.7746 | 184 µs | 375.1641 | 11372.0452 | 57.4486 |
+| `mandelbrot_f64` | **13.0783** | 164 µs | 22.8799 | 141 µs | 367.0807 | 10771.9322 | 58.1450 |
+| `where_clamp_f32` | **0.0584** | 68 µs | 0.0712 | 61 µs | 4.5077 | 9.0371 | 0.8003 |
+| `sqrt_f32` | **0.1306** | 40 µs | 0.1319 | 37 µs | 2.3571 | 1.4946 | 0.2601 |
+| `fabs_f32` | **0.0847** | 30 µs | 0.0894 | 25 µs | 1.8889 | 1.7655 | 0.1310 |
+| `bitwise_sh_i32` | **0.0892** | 50 µs | 0.1030 | 45 µs | 36.0381 | 213.5684 | 0.3170 |
+| `int_cmp_i32` | **0.0596** | 24 µs | 0.0722 | 21 µs | 1.5032 | 0.7320 | 0.0869 |
+| `conv_i32_f32` | 0.0867 | 40 µs | **0.0865** | 36 µs | 1.9813 | 0.3998 | 0.5312 |
+| `asin_bc_f32` (SLEEF) | **0.4806** | 53 µs | 0.5032 | 50 µs | — | 0.8450 | — |
+| `exp_xx_f32` (SLEEF) | 0.4918 | 20 µs | **0.4907** | 22 µs | — | 0.6674 | — |
+| `log_xx1_f32` (SLEEF) | **0.6059** | 24 µs | 0.6115 | 25 µs | — | 0.7993 | — |
+| `asin_bc_f64` (SLEEF) | **1.1261** | 34 µs | 1.1676 | 32 µs | — | 1.5991 | — |
+| `bsum_abc_f32` | **0.6300** | 51 µs | 0.6524 | 46 µs | 2.4108 | 61.9610 | 0.6023 |
+| `bmin_ab_f32` | 0.1625 | 36 µs | **0.1616** | 36 µs | 17.0437 | 40.4502 | 14.8216 |
+| `bmax_abs_f32` | **0.1362** | 31 µs | 0.1407 | 29 µs | 18.6132 | 54.0078 | 15.5788 |
+
+#### Intel Core i9-13900K (P-core `taskset -c 0`, clean CPUID skip to AVX2 + SLEEF)
+
+| Kernel | AVX2 | Prep | TCC | Interp | Host `cc` |
+|---|---:|---:|---:|---:|---:|
+| `add_f32` | **0.0624** | 111 µs | 0.0722 | 0.1247 | 0.0681 |
+| `horner3_f32` | **0.0652** | 57 µs | 0.3118 | 0.6151 | 0.0961 |
+| `deep_tree_f32` | **0.3049** | 91 µs | 5.3810 | 1.5833 | 0.3328 |
+| `locals_poly_f32` | **0.0626** | 55 µs | 0.2100 | 3.5426 | 0.4438 |
+| `add_f64` | **0.1375** | 30 µs | 0.1530 | 0.2003 | 0.1564 |
+| `deep_tree_f64` | 0.9040 | 78 µs | 5.4500 | 2.6143 | **0.8690** |
+| `mandelbrot_f32` | **13.3610** | 173 µs | 223.8231 | 11353.6989 | 53.0888 |
+| `mandelbrot_f64` | **24.6405** | 131 µs | 223.8752 | 10588.7719 | 53.6108 |
+| `where_clamp_f32` | **0.0652** | 53 µs | 3.9997 | 7.2693 | 1.0887 |
+| `sqrt_f32` | **0.1369** | 33 µs | 1.4495 | 1.3799 | 0.1373 |
+| `fabs_f32` | 0.0684 | 19 µs | 1.2021 | 1.0841 | **0.0681** |
+| `bitwise_sh_i32` | **0.0691** | 41 µs | 18.1444 | 223.8652 | 0.3122 |
+| `int_cmp_i32` | **0.0689** | 18 µs | 1.0191 | 0.6762 | 0.0824 |
+| `conv_i32_f32` | **0.0685** | 29 µs | 4.7418 | 0.3102 | 0.4703 |
+| `asin_bc_f32` (SLEEF) | **0.4043** | 43 µs | — | 0.7172 | — |
+| `exp_xx_f32` (SLEEF) | **0.3911** | 17 µs | — | 0.4988 | — |
+| `log_xx1_f32` (SLEEF) | **0.5751** | 18 µs | — | 0.7208 | — |
+| `asin_bc_f64` (SLEEF) | **1.0012** | 26 µs | — | 1.3799 | — |
+| `bsum_abc_f32` | 0.4064 | 40 µs | 1.4709 | 66.1548 | **0.3656** |
+| `bmin_ab_f32` | **0.1605** | 29 µs | 17.3055 | 43.5449 | 15.1496 |
+| `bmax_abs_f32` | **0.1240** | 20 µs | 18.2363 | 63.4470 | 15.2580 |
+
+### Final Verification Matrix (Phases A–E, Commit `963f47d`)
+
+- **Apple M4 Pro (ARM64 NEON):** 436/436 `ctest` passed (default 4.15s & `ME_DSL_JIT_SIMD_FUSED=0` 4.26s), 0 warnings.
+- **AMD Zen 4 (port 23, GCC 16.2.1):** 436/436 `ctest` passed across all 3 modes (AVX-512 0.41s, `ME_DSL_JIT_AVX512_FUSED=0` AVX2 0.42s, `ME_DSL_JIT_SIMD_FUSED=0` TCC 0.47s), 0 warnings in `src/dsl_menudet_*.c`.
+- **Intel i9-13900K (port 22, GCC 15.2.0):** clean CPUID skip to AVX2; 436/436 `ctest` passed (AVX2 0.44s & TCC 0.43s), 0 warnings in `src/dsl_menudet_*.c`.
+- **WASM32 (Emscripten, port 22):** 71/71 `ctest` passed in 0.54s.
+- **C-Blosc2 (isolated clone against installed `menudet-ir` core):** 1701/1701 `ctest` passed in 13.46s.
+- **GitHub CI (`ci.yml` on `963f47d`, run `50517096300`):** 10/10 jobs green (`ubuntu-latest gcc`, `macos-latest gcc`, `windows-latest clang-cl`, `windows-arm64`, `linux-arm64-jit`, `linux-arm64-interpreter`, `linux-clang`, `sanitizer-qualification` ASan+UBSan, `miniexpr-wasm32`, `miniexpr-wasm32-standalone`).
