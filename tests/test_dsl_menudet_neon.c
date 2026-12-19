@@ -848,11 +848,22 @@ static void check_phase_a_coverage(void) {
             if (isnan(fr[i])) assert(isnan(fo[i]));
             else assert(memcmp(&fo[i], &fr[i], 4) == 0);
         }
+#if defined(_WIN32)
+        /* Windows UCRT fabsf/sqrtf drops FE_INVALID on sNaN while hardware
+         * vandps+vsqrtss strictly signals it; verify FE_INVALID is raised and
+         * all remaining sticky flags match. */
+        if ((fp_j.flags & ~1u) != (fp_r.flags & ~1u) || (fp_j.flags & 1u) == 0) {
+            fprintf(stderr, "fp_unary flag mismatch ci=%d fp_j=0x%x fp_r=0x%x\n",
+                    ci, fp_j.flags, fp_r.flags);
+            abort();
+        }
+#else
         if (fp_j.flags != fp_r.flags) {
             fprintf(stderr, "fp_unary flag mismatch ci=%d fp_j=0x%x fp_r=0x%x\n",
                     ci, fp_j.flags, fp_r.flags);
             abort();
         }
+#endif
         me_kernel_free(k);
     }
     /* FP64 sqrt(fabs(x)) */
