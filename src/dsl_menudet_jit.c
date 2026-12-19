@@ -7,6 +7,7 @@
 #include "dsl_menudet_expr.h"
 #include "dsl_menudet_types.h"
 #include "dsl_menudet_batch.h"
+#include "dsl_menudet_neon.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1669,40 +1670,67 @@ static bool pj_block(me_dsl_compiled_program *p, const me_dsl_compiled_block *bl
                     }
                 }
             }
-            char *values[3] = {0};
-            bool ok = true;
-            for (int j = 0; j < 3; j++) {
-                /* The compiler inserts authoritative checked int64 conversions
-                 * for floating/unsigned bounds before lowering. */
-                if (!nodes[j] || !pj_integral(nodes[j]->dtype) || pj_unsigned(nodes[j]->dtype)) {
-                    ok = false;
-                    break;
-                }
-                values[j] = pj_expr(p,nodes[j],defined,0,constants,s,flow.next_temp);
-                if (!values[j]) { ok = false; break; }
-            }
+            int64_t cstart = 0, cstop = 0, cstep = 0;
+            bool const_bounds = p->vars.dtypes[index] == ME_INT64 &&
+                nodes[0] && pj_integral(nodes[0]->dtype) && !pj_unsigned(nodes[0]->dtype) &&
+                nodes[1] && pj_integral(nodes[1]->dtype) && !pj_unsigned(nodes[1]->dtype) &&
+                nodes[2] && pj_integral(nodes[2]->dtype) && !pj_unsigned(nodes[2]->dtype) &&
+                pj_loop_integer(p, nodes[0], constants, &cstart, 0) &&
+                pj_loop_integer(p, nodes[1], constants, &cstop, 0) &&
+                pj_loop_integer(p, nodes[2], constants, &cstep, 0) &&
+                cstep != 0 &&
+                (cstep > 0 ? cstop <= INT64_MAX - cstep : cstop >= INT64_MIN - cstep);
             int label = (*flow.next_label)++;
-            ok = ok && p->vars.dtypes[index] == ME_INT64 && pj_append(s,
-                "{ int64_t pj_iter_%d = %s; int64_t pj_stop_%d = %s; int64_t pj_step_%d = %s;\n"
-                "if (pj_status) return pj_status; if (!pj_step_%d) return -5;\n"
-                "while (pj_step_%d > 0 ? pj_iter_%d < pj_stop_%d : pj_iter_%d > pj_stop_%d) {\n"
-                "local_%d = pj_iter_%d;\n",
-                label,values[0],label,values[1],label,values[2],label,
-                label,label,label,label,label,index,label);
-            for (int j = 0; j < 3; j++) free(values[j]);
-            if (!ok) return false;
-            bool body_defined[ME_MAX_VARS];
-            memcpy(body_defined,defined,sizeof(body_defined));
-            body_defined[index] = true;
-            pj_flow loop_flow = {flow.next_label,flow.next_temp,label};
-            if (!pj_block(p,&stmt->as.for_loop.body,body_defined,s,depth+1,constants,loop_flow)) return false;
-            /* Continue performs advancement; overflow exhausts the range just as
-             * in the interpreter, without executing overflowing signed addition. */
-            if (!pj_append(s,
-                "pj_continue_%d: ;\n"
-                "if (pj_step_%d > 0 ? pj_iter_%d > INT64_MAX-pj_step_%d : pj_iter_%d < INT64_MIN-pj_step_%d) break;\n"
-                "pj_iter_%d += pj_step_%d;\n} pj_break_%d: ; }\n",
-                label,label,label,label,label,label,label,label,label)) return false;
+            bool ok = true;
+            if (const_bounds) {
+                ok = pj_append(s,
+                    "{ for (int64_t pj_iter_%d = %lldLL; pj_iter_%d %s %lldLL; pj_iter_%d += %lldLL) {\n"
+                    "local_%d = pj_iter_%d;\n",
+                    label, (long long)cstart,
+                    label, cstep > 0 ? "<" : ">", (long long)cstop,
+                    label, (long long)cstep,
+                    index, label);
+                if (!ok) return false;
+                bool body_defined[ME_MAX_VARS];
+                memcpy(body_defined, defined, sizeof(body_defined));
+                body_defined[index] = true;
+                pj_flow loop_flow = {flow.next_label, flow.next_temp, label};
+                if (!pj_block(p, &stmt->as.for_loop.body, body_defined, s, depth+1, constants, loop_flow)) return false;
+                if (!pj_append(s, "pj_continue_%d: ;\n} pj_break_%d: ; }\n", label, label)) return false;
+            } else {
+                char *values[3] = {0};
+                for (int j = 0; j < 3; j++) {
+                    /* The compiler inserts authoritative checked int64 conversions
+                     * for floating/unsigned bounds before lowering. */
+                    if (!nodes[j] || !pj_integral(nodes[j]->dtype) || pj_unsigned(nodes[j]->dtype)) {
+                        ok = false;
+                        break;
+                    }
+                    values[j] = pj_expr(p,nodes[j],defined,0,constants,s,flow.next_temp);
+                    if (!values[j]) { ok = false; break; }
+                }
+                ok = ok && p->vars.dtypes[index] == ME_INT64 && pj_append(s,
+                    "{ int64_t pj_iter_%d = %s; int64_t pj_stop_%d = %s; int64_t pj_step_%d = %s;\n"
+                    "if (pj_status) return pj_status; if (!pj_step_%d) return -5;\n"
+                    "while (pj_step_%d > 0 ? pj_iter_%d < pj_stop_%d : pj_iter_%d > pj_stop_%d) {\n"
+                    "local_%d = pj_iter_%d;\n",
+                    label,values[0],label,values[1],label,values[2],label,
+                    label,label,label,label,label,index,label);
+                for (int j = 0; j < 3; j++) free(values[j]);
+                if (!ok) return false;
+                bool body_defined[ME_MAX_VARS];
+                memcpy(body_defined,defined,sizeof(body_defined));
+                body_defined[index] = true;
+                pj_flow loop_flow = {flow.next_label,flow.next_temp,label};
+                if (!pj_block(p,&stmt->as.for_loop.body,body_defined,s,depth+1,constants,loop_flow)) return false;
+                /* Continue performs advancement; overflow exhausts the range just as
+                 * in the interpreter, without executing overflowing signed addition. */
+                if (!pj_append(s,
+                    "pj_continue_%d: ;\n"
+                    "if (pj_step_%d > 0 ? pj_iter_%d > INT64_MAX-pj_step_%d : pj_iter_%d < INT64_MIN-pj_step_%d) break;\n"
+                    "pj_iter_%d += pj_step_%d;\n} pj_break_%d: ; }\n",
+                    label,label,label,label,label,label,label,label,label)) return false;
+            }
             /* A range can be empty. Newly initialized locals cannot be assumed
              * defined afterwards; retain safe fallback for such later reads. */
         }
@@ -1848,57 +1876,22 @@ static bool pj_arith_bridge_enabled(void) {
     return true;
 }
 
-typedef enum {
-    PJ_ARITH_NODE_VAR,
-    PJ_ARITH_NODE_UNIFORM_VAR,
-    PJ_ARITH_NODE_UNIFORM_CONVERSION,
-    PJ_ARITH_NODE_INTEGER_WIDEN,
-    PJ_ARITH_NODE_LITERAL,
-    PJ_ARITH_NODE_UNARY,
-    PJ_ARITH_NODE_BINARY,
-    PJ_ARITH_NODE_COMPARE
-} pj_arith_node_kind;
-
-typedef struct {
-    const me_expr *expr;
-    pj_arith_node_kind kind;
-    int op;
-    int left;
-    int right;
-    bool uniform;
-    int uses;
-    int temp_slot;
-    int var_index;
-    int scalar_id;
-} pj_arith_node;
-
-typedef struct {
-    pj_arith_node nodes[64];
-    int count;
-    int root;
-    int ntemps;
-    int nnodes;
-    int uniform_ops;
-    me_dtype dtype;
-    const char *carrier;
-    const char *carrier_type;
-    const char *var_type;
-    int strip;
-} pj_arith_dag;
-
 static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_program *p,
-                                     const me_expr *n, const char **reason) {
+                                     const me_expr *n, const int *local_node,
+                                     const char **reason) {
     if (!n) {
         *reason = "unsupported-leaf";
         return -1;
     }
-    for (int i = 0; i < dag->count; i++) {
-        if (pj_cse_equal(p, dag->nodes[i].expr, n, 0)) {
-            dag->nodes[i].uses++;
-            return i;
+    if (!local_node) {
+        for (int i = 0; i < dag->count; i++) {
+            if (pj_cse_equal(p, dag->nodes[i].expr, n, 0)) {
+                dag->nodes[i].uses++;
+                return i;
+            }
         }
     }
-    if (dag->count >= 64) {
+    if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
         *reason = "too-many-temps";
         return -1;
     }
@@ -1966,7 +1959,25 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
             *reason = "unsupported-leaf";
             return -1;
         }
-        if (dag->count >= 64) {
+        if (var_idx >= p->n_inputs) {
+            if (!local_node || local_node[var_idx] < 0) {
+                *reason = "unsupported-leaf";
+                return -1;
+            }
+            dag->nodes[local_node[var_idx]].uses++;
+            return local_node[var_idx];
+        }
+        pj_arith_node_kind vkind = (p->vars.uniform[var_idx] || (n->flags & ME_EXPR_FLAG_UNIFORM_INPUT)) ?
+            PJ_ARITH_NODE_UNIFORM_VAR : PJ_ARITH_NODE_VAR;
+        if (local_node) {
+            for (int i = 0; i < dag->count; i++) {
+                if (dag->nodes[i].kind == vkind && dag->nodes[i].var_index == var_idx) {
+                    dag->nodes[i].uses++;
+                    return i;
+                }
+            }
+        }
+        if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
             *reason = "too-many-temps";
             return -1;
         }
@@ -1979,22 +1990,25 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         node->right = -1;
         node->scalar_id = -1;
         node->var_index = var_idx;
-        if (p->vars.uniform[var_idx] || (n->flags & ME_EXPR_FLAG_UNIFORM_INPUT)) {
-            node->kind = PJ_ARITH_NODE_UNIFORM_VAR;
-            node->uniform = true;
-        } else {
-            node->kind = PJ_ARITH_NODE_VAR;
-            node->uniform = false;
-        }
+        node->kind = vkind;
+        node->uniform = (vkind == PJ_ARITH_NODE_UNIFORM_VAR);
         return idx;
     }
 
     if (kind == ME_CONSTANT) {
+        uint64_t lit_bits = 0;
         if (pj_float(dag->dtype)) {
             double val = (dag->dtype == ME_FLOAT32) ? (double)n->literal_f32 : n->value;
             if (!isfinite(val)) {
                 *reason = "unsupported-leaf";
                 return -1;
+            }
+            if (dag->dtype == ME_FLOAT32) {
+                uint32_t u = 0;
+                memcpy(&u, &n->literal_f32, sizeof(u));
+                lit_bits = (uint64_t)u;
+            } else {
+                memcpy(&lit_bits, &n->value, sizeof(lit_bits));
             }
         } else if (pj_integer(dag->dtype)) {
             if (!(n->flags & ME_EXPR_FLAG_INTEGER_LITERAL)) {
@@ -2005,7 +2019,16 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
             *reason = "unsupported-leaf";
             return -1;
         }
-        if (dag->count >= 64) {
+        if (local_node && pj_float(dag->dtype)) {
+            for (int i = 0; i < dag->count; i++) {
+                if (dag->nodes[i].kind == PJ_ARITH_NODE_LITERAL &&
+                    dag->nodes[i].lit_bits == lit_bits) {
+                    dag->nodes[i].uses++;
+                    return i;
+                }
+            }
+        }
+        if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
             *reason = "too-many-temps";
             return -1;
         }
@@ -2019,6 +2042,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
         node->scalar_id = -1;
         node->kind = PJ_ARITH_NODE_LITERAL;
         node->uniform = true;
+        node->lit_bits = lit_bits;
         return idx;
     }
 
@@ -2050,9 +2074,18 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 *reason = "unsupported-op";
                 return -1;
             }
-            int left_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[0], reason);
+            int left_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[0], local_node, reason);
             if (left_idx < 0) return -1;
-            if (dag->count >= 64) {
+            if (local_node) {
+                for (int i = 0; i < dag->count; i++) {
+                    if (dag->nodes[i].kind == PJ_ARITH_NODE_UNARY &&
+                        dag->nodes[i].op == 0 && dag->nodes[i].left == left_idx) {
+                        dag->nodes[i].uses++;
+                        return i;
+                    }
+                }
+            }
+            if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
                 *reason = "too-many-temps";
                 return -1;
             }
@@ -2085,11 +2118,21 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
                 *reason = "unsupported-op";
                 return -1;
             }
-            int left_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[0], reason);
+            int left_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[0], local_node, reason);
             if (left_idx < 0) return -1;
-            int right_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[square ? 0 : 1], reason);
+            int right_idx = pj_arith_find_or_add_node(dag, p, (const me_expr *)n->parameters[square ? 0 : 1], local_node, reason);
             if (right_idx < 0) return -1;
-            if (dag->count >= 64) {
+            pj_arith_node_kind bkind = comparison ? PJ_ARITH_NODE_COMPARE : PJ_ARITH_NODE_BINARY;
+            if (local_node && !comparison) {
+                for (int i = 0; i < dag->count; i++) {
+                    if (dag->nodes[i].kind == bkind && dag->nodes[i].op == op_code &&
+                        dag->nodes[i].left == left_idx && dag->nodes[i].right == right_idx) {
+                        dag->nodes[i].uses++;
+                        return i;
+                    }
+                }
+            }
+            if (dag->count >= ME_PJ_ARITH_MAX_NODES) {
                 *reason = "too-many-temps";
                 return -1;
             }
@@ -2099,7 +2142,7 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
             node->uses = 1;
             node->temp_slot = -1;
             node->scalar_id = -1;
-            node->kind = comparison ? PJ_ARITH_NODE_COMPARE : PJ_ARITH_NODE_BINARY;
+            node->kind = bkind;
             node->op = op_code;
             node->left = left_idx;
             node->right = right_idx;
@@ -2112,84 +2155,11 @@ static int pj_arith_find_or_add_node(pj_arith_dag *dag, const me_dsl_compiled_pr
     return -1;
 }
 
-static bool pj_match_arith_tree(pj_arith_dag *dag, const me_dsl_compiled_program *p,
-                                const me_expr *root, const char **reason) {
-    if (!p || !root) {
-        *reason = "unsupported-leaf";
-        return false;
-    }
-    memset(dag, 0, sizeof(*dag));
-    bool comparison = is_comparison_node(root) && root->dtype == ME_BOOL && ARITY(root->type) == 2;
-    dag->dtype = comparison ? ((const me_expr *)root->parameters[0])->dtype : root->dtype;
-    if (comparison && (!pj_float(dag->dtype) ||
-        ((const me_expr *)root->parameters[1])->dtype != dag->dtype)) {
-        *reason = "mixed-dtype";
-        return false;
-    }
-    if (dag->dtype == ME_FLOAT64) {
-        dag->carrier = "f64";
-        dag->carrier_type = "double";
-        dag->var_type = "double";
-        dag->strip = 512;
-    } else if (dag->dtype == ME_FLOAT32) {
-        dag->carrier = "f32";
-        dag->carrier_type = "float";
-        dag->var_type = "float";
-        dag->strip = 1024;
-    } else if (dag->dtype == ME_INT64 || dag->dtype == ME_UINT64) {
-        dag->carrier = "u64";
-        dag->carrier_type = "uint64_t";
-        dag->var_type = pj_type(dag->dtype);
-        dag->strip = 512;
-    } else if (dag->dtype == ME_INT32 || dag->dtype == ME_UINT32) {
-        dag->carrier = "u32";
-        dag->carrier_type = "uint32_t";
-        dag->var_type = pj_type(dag->dtype);
-        dag->strip = 1024;
-    } else if (dag->dtype == ME_INT16 || dag->dtype == ME_UINT16) {
-        dag->carrier = "u16";
-        dag->carrier_type = "uint16_t";
-        dag->var_type = pj_type(dag->dtype);
-        dag->strip = 2048;
-    } else if (dag->dtype == ME_INT8 || dag->dtype == ME_UINT8) {
-        dag->carrier = "u8";
-        dag->carrier_type = "uint8_t";
-        dag->var_type = pj_type(dag->dtype);
-        dag->strip = 4096;
-    } else {
-        *reason = "mixed-dtype";
-        return false;
-    }
-
-    if (p->output_dtype != (comparison ? ME_BOOL : dag->dtype)) {
-        *reason = "mixed-dtype";
-        return false;
-    }
-
-    int root_idx = pj_arith_find_or_add_node(dag, p, root, reason);
-    if (root_idx < 0) {
-        return false;
-    }
-    dag->root = root_idx;
-    dag->nnodes = dag->count;
-
-    int n_literals = 0;
-    int n_uniform_subs = 0;
-    for (int i = 0; i < dag->count; i++) {
-        pj_arith_node *node = &dag->nodes[i];
-        if (node->kind == PJ_ARITH_NODE_LITERAL) {
-            node->scalar_id = n_literals++;
-        } else if (node->uniform && (node->kind == PJ_ARITH_NODE_UNARY ||
-                   node->kind == PJ_ARITH_NODE_BINARY || node->kind == PJ_ARITH_NODE_UNIFORM_CONVERSION)) {
-            node->scalar_id = n_uniform_subs++;
-        }
-    }
-    dag->uniform_ops = n_uniform_subs;
-
-    /* Temporary slot allocation */
+static bool pj_arith_assign_temp_slots(pj_arith_dag *dag, const char **reason) {
+    /* Temporary slot allocation (4 strip buffers for the C arithmetic bridge). */
     int free_mask = 0x0F;
     int peak_temps = 0;
-    int rem_uses[64];
+    int rem_uses[ME_PJ_ARITH_MAX_NODES];
     for (int i = 0; i < dag->count; i++) {
         rem_uses[i] = dag->nodes[i].uses;
     }
@@ -2238,6 +2208,162 @@ static bool pj_match_arith_tree(pj_arith_dag *dag, const me_dsl_compiled_program
         }
     }
     dag->ntemps = peak_temps;
+    return true;
+}
+
+static bool pj_match_arith_block(pj_arith_dag *dag, const me_dsl_compiled_program *p,
+                                 const char **reason) {
+    if (!p || p->block.nstmts < 1) {
+        *reason = "unsupported-leaf";
+        return false;
+    }
+    int nstmts = p->block.nstmts;
+    for (int s = 0; s < nstmts - 1; s++) {
+        if (p->block.stmts[s]->kind != ME_DSL_STMT_ASSIGN) {
+            *reason = "control-flow";
+            return false;
+        }
+    }
+    if (p->block.stmts[nstmts - 1]->kind != ME_DSL_STMT_RETURN) {
+        *reason = "control-flow";
+        return false;
+    }
+    const me_expr *root = p->block.stmts[nstmts - 1]->as.return_stmt.expr.expr;
+    if (!root) {
+        *reason = "unsupported-leaf";
+        return false;
+    }
+    bool has_locals = (nstmts > 1 || p->n_locals > 0);
+    memset(dag, 0, sizeof(*dag));
+    bool comparison = is_comparison_node(root) && root->dtype == ME_BOOL && ARITY(root->type) == 2;
+    if (has_locals && comparison) {
+        *reason = "locals-compare";
+        return false;
+    }
+    dag->dtype = comparison ? ((const me_expr *)root->parameters[0])->dtype : root->dtype;
+    if (comparison && (!pj_float(dag->dtype) ||
+        ((const me_expr *)root->parameters[1])->dtype != dag->dtype)) {
+        *reason = "mixed-dtype";
+        return false;
+    }
+    if (dag->dtype == ME_FLOAT64) {
+        dag->carrier = "f64";
+        dag->carrier_type = "double";
+        dag->var_type = "double";
+        dag->strip = 512;
+    } else if (dag->dtype == ME_FLOAT32) {
+        dag->carrier = "f32";
+        dag->carrier_type = "float";
+        dag->var_type = "float";
+        dag->strip = 1024;
+    } else if (dag->dtype == ME_INT64 || dag->dtype == ME_UINT64) {
+        dag->carrier = "u64";
+        dag->carrier_type = "uint64_t";
+        dag->var_type = pj_type(dag->dtype);
+        dag->strip = 512;
+    } else if (dag->dtype == ME_INT32 || dag->dtype == ME_UINT32) {
+        dag->carrier = "u32";
+        dag->carrier_type = "uint32_t";
+        dag->var_type = pj_type(dag->dtype);
+        dag->strip = 1024;
+    } else if (dag->dtype == ME_INT16 || dag->dtype == ME_UINT16) {
+        dag->carrier = "u16";
+        dag->carrier_type = "uint16_t";
+        dag->var_type = pj_type(dag->dtype);
+        dag->strip = 2048;
+    } else if (dag->dtype == ME_INT8 || dag->dtype == ME_UINT8) {
+        dag->carrier = "u8";
+        dag->carrier_type = "uint8_t";
+        dag->var_type = pj_type(dag->dtype);
+        dag->strip = 4096;
+    } else {
+        *reason = "mixed-dtype";
+        return false;
+    }
+
+    if (p->output_dtype != (comparison ? ME_BOOL : dag->dtype)) {
+        *reason = "mixed-dtype";
+        return false;
+    }
+
+    int local_node[ME_MAX_VARS];
+    for (int i = 0; i < ME_MAX_VARS; i++) local_node[i] = -1;
+    int assigned_nodes[ME_PJ_ARITH_MAX_NODES];
+    int n_assigned = 0;
+
+    if (has_locals) {
+        for (int s = 0; s < nstmts - 1; s++) {
+            const me_dsl_compiled_stmt *st = p->block.stmts[s];
+            int slot = st->as.assign.local_slot;
+            if (slot < 0 || slot >= p->n_locals) {
+                *reason = "unsupported-leaf";
+                return false;
+            }
+            int var_idx = p->local_var_indices[slot];
+            if (var_idx < p->n_inputs || var_idx >= p->vars.count ||
+                p->vars.dtypes[var_idx] != dag->dtype) {
+                *reason = "mixed-dtype";
+                return false;
+            }
+            const me_expr *rhs = st->as.assign.value.expr;
+            if (!rhs || rhs->dtype != dag->dtype) {
+                *reason = "mixed-dtype";
+                return false;
+            }
+            int rhs_idx = pj_arith_find_or_add_node(dag, p, rhs, local_node, reason);
+            if (rhs_idx < 0) return false;
+            /* The assignment itself does not count as a consumer use. */
+            if (dag->nodes[rhs_idx].uses > 0) dag->nodes[rhs_idx].uses--;
+            local_node[var_idx] = rhs_idx;
+            if (n_assigned < ME_PJ_ARITH_MAX_NODES) {
+                assigned_nodes[n_assigned++] = rhs_idx;
+            } else {
+                *reason = "too-many-temps";
+                return false;
+            }
+        }
+    }
+
+    int root_idx = pj_arith_find_or_add_node(dag, p, root, has_locals ? local_node : NULL, reason);
+    if (root_idx < 0) {
+        return false;
+    }
+    if (has_locals) {
+        /* Reject dead local assignments so potentially raising FP ops are not dropped. */
+        for (int a = 0; a < n_assigned; a++) {
+            if (dag->nodes[assigned_nodes[a]].uses == 0 && assigned_nodes[a] != root_idx) {
+                *reason = "dead-local";
+                return false;
+            }
+        }
+        /* Recompute exact consumer use counts across the DAG. */
+        for (int i = 0; i < dag->count; i++) dag->nodes[i].uses = 0;
+        for (int i = 0; i < dag->count; i++) {
+            pj_arith_node *node = &dag->nodes[i];
+            if (node->kind == PJ_ARITH_NODE_UNARY && node->left >= 0) {
+                dag->nodes[node->left].uses++;
+            } else if (node->kind == PJ_ARITH_NODE_BINARY || node->kind == PJ_ARITH_NODE_COMPARE) {
+                if (node->left >= 0) dag->nodes[node->left].uses++;
+                if (node->right >= 0) dag->nodes[node->right].uses++;
+            }
+        }
+        dag->nodes[root_idx].uses++;
+    }
+    dag->root = root_idx;
+    dag->nnodes = dag->count;
+
+    int n_literals = 0;
+    int n_uniform_subs = 0;
+    for (int i = 0; i < dag->count; i++) {
+        pj_arith_node *node = &dag->nodes[i];
+        if (node->kind == PJ_ARITH_NODE_LITERAL) {
+            node->scalar_id = n_literals++;
+        } else if (node->uniform && (node->kind == PJ_ARITH_NODE_UNARY ||
+                   node->kind == PJ_ARITH_NODE_BINARY || node->kind == PJ_ARITH_NODE_UNIFORM_CONVERSION)) {
+            node->scalar_id = n_uniform_subs++;
+        }
+    }
+    dag->uniform_ops = n_uniform_subs;
     return true;
 }
 
@@ -2707,9 +2833,11 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
             continue;
         }
         /* A dead floating-point assignment can still raise observable FP
-         * flags. Force the store so optimizing host compilers keep its RHS. */
+         * flags. Force the store on optimizing host compilers; MiniCC does
+         * not perform dead-store elimination. */
         me_dtype dtype = p->vars.dtypes[index];
-        const char *qualifier = pj_float(dtype) ? "volatile " : "";
+        const char *qualifier = (pj_float(dtype) && p->compiler != ME_DSL_COMPILER_LIBTCC) ?
+            "volatile " : "";
         if (!pj_type(dtype) ||
             !pj_append(&body,"%s%s local_%d;\n",qualifier,pj_type(dtype),index)) {
             free(body.text);
@@ -2870,19 +2998,16 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
     }
     pj_arith_dag arith_dag = {0};
     if (p->compiler == ME_DSL_COMPILER_LIBTCC && !scalar &&
-        p->block.nstmts == 1 && p->block.stmts[0]->kind == ME_DSL_STMT_RETURN &&
-        p->n_locals == 0 && !p->uses_ndim && !p->uses_flat_idx &&
+        p->block.nstmts >= 1 && !p->uses_ndim && !p->uses_flat_idx &&
         !p->uses_i_mask && !p->uses_n_mask) {
         if (!pj_arith_bridge_enabled()) {
             arith_rejection_reason = "disabled";
         } else if (p->fp_mode != ME_DSL_FP_STRICT) {
             arith_rejection_reason = "non-strict-fp";
-        } else {
-            const me_expr *ret_expr = p->block.stmts[0]->as.return_stmt.expr.expr;
-            if (pj_match_arith_tree(&arith_dag, p, ret_expr, &arith_rejection_reason)) {
-                if (pj_emit_arith_bridge(&arith_dag, p, &unmasked_bridge)) {
-                    use_arith_bridge = true;
-                }
+        } else if (pj_match_arith_block(&arith_dag, p, &arith_rejection_reason) &&
+                   pj_arith_assign_temp_slots(&arith_dag, &arith_rejection_reason)) {
+            if (pj_emit_arith_bridge(&arith_dag, p, &unmasked_bridge)) {
+                use_arith_bridge = true;
             }
         }
         if (use_arith_bridge) {
@@ -2980,30 +3105,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
             scalar ? "" : loop_close);
     }
 
-    int used = snprintf(source,capacity,
-        "/* menudet-1.1 lowering-r33 integral-math arith-bridge abi-r12 */\n"
-        "#include <stdint.h>\n"
-        "#include <limits.h>\n"
-        "#include <string.h>\n"
-#ifndef __EMSCRIPTEN__
-        "#include <math.h>\n"
-#endif
-        "typedef _Bool (*pj_cmp)(const void *,double,double);\n"
-        "typedef double (*pj_math)(const void *,double);\n"
-        "typedef double (*pj_math2)(const void *,double,double);\n"
-        "typedef double (*pj_libm)(double);\n"
-        "typedef double (*pj_libm2)(double,double);\n"
-        "typedef float (*pj_libmf)(float);\n"
-        "typedef float (*pj_libm2f)(float,float);\n"
-        "typedef double (*pj_libm3)(double,double,double);\n"
-        "typedef float (*pj_libm3f)(float,float,float);\n"
-        "typedef double (*pj_ldexpd)(double,int);\n"
-        "typedef float (*pj_ldexpf)(float,int);\n"
-        "typedef _Bool (*pj_predf)(float);\n"
-        "typedef _Bool (*pj_predd)(double);\n"
-        "typedef _Bool (*pj_pred)(const void *,double);\n"
-        "typedef uint64_t (*pj_iop)(const void *,uint64_t,uint64_t,int *);\n"
-        "typedef uint64_t (*pj_checked)(const void *,uint64_t,uint64_t,uint64_t,int *);\n"
+    const char *arith_table_decl = (use_arith_bridge || use_ramp_bridge) ?
         "typedef struct me_pj_arith_table {\n"
         "    void (*f64_vv[4])(const double *, const double *, double *restrict, int);\n"
         "    void (*f64_vs[4])(const double *, double, double *restrict, int);\n"
@@ -3046,6 +3148,90 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
         "#define PJ_ARITH_SUB 1\n"
         "#define PJ_ARITH_MUL 2\n"
         "#define PJ_ARITH_DIV 3\n"
+        "extern void *memcpy(void *, const void *, size_t);\n"
+        : "";
+
+    const char *libm_decls = (p->menudet_jit_nmath > 0 || p->menudet_jit_nmath2 > 0) ?
+        "extern double fabs(double);\nextern float fabsf(float);\n"
+        "extern double sqrt(double);\nextern float sqrtf(float);\n"
+        "extern double floor(double);\nextern float floorf(float);\n"
+        "extern double ceil(double);\nextern float ceilf(float);\n"
+        "extern double trunc(double);\nextern float truncf(float);\n"
+        "extern double exp(double);\nextern float expf(float);\n"
+        "extern double exp2(double);\nextern float exp2f(float);\n"
+        "extern double expm1(double);\nextern float expm1f(float);\n"
+        "extern double log(double);\nextern float logf(float);\n"
+        "extern double log10(double);\nextern float log10f(float);\n"
+        "extern double log1p(double);\nextern float log1pf(float);\n"
+        "extern double log2(double);\nextern float log2f(float);\n"
+        "extern double sin(double);\nextern float sinf(float);\n"
+        "extern double cos(double);\nextern float cosf(float);\n"
+        "extern double tan(double);\nextern float tanf(float);\n"
+        "extern double sinh(double);\nextern float sinhf(float);\n"
+        "extern double cosh(double);\nextern float coshf(float);\n"
+        "extern double tanh(double);\nextern float tanhf(float);\n"
+        "extern double asin(double);\nextern float asinf(float);\n"
+        "extern double acos(double);\nextern float acosf(float);\n"
+        "extern double atan(double);\nextern float atanf(float);\n"
+        "extern double asinh(double);\nextern float asinhf(float);\n"
+        "extern double acosh(double);\nextern float acoshf(float);\n"
+        "extern double atanh(double);\nextern float atanhf(float);\n"
+        "extern double cbrt(double);\nextern float cbrtf(float);\n"
+        "extern double erf(double);\nextern float erff(float);\n"
+        "extern double erfc(double);\nextern float erfcf(float);\n"
+        "extern double lgamma(double);\nextern float lgammaf(float);\n"
+        "extern double tgamma(double);\nextern float tgammaf(float);\n"
+        "extern double atan2(double, double);\nextern float atan2f(float, float);\n"
+        "extern double hypot(double, double);\nextern float hypotf(float, float);\n"
+        "extern double copysign(double, double);\n"
+        "extern double fdim(double, double);\nextern float fdimf(float, float);\n"
+        "extern double fmod(double, double);\nextern float fmodf(float, float);\n"
+        "extern double nextafter(double, double);\nextern float nextafterf(float, float);\n"
+        "extern double pow(double, double);\nextern float powf(float, float);\n"
+        : "";
+
+    int used = snprintf(source,capacity,
+        "/* menudet-1.1 lowering-r34 integral-math arith-bridge abi-r12 */\n"
+        "#if defined(__INT64_TYPE__) && defined(__SIZE_TYPE__)\n"
+        "typedef signed char int8_t;\n"
+        "typedef short int16_t;\n"
+        "typedef int int32_t;\n"
+        "typedef __INT64_TYPE__ int64_t;\n"
+        "typedef unsigned char uint8_t;\n"
+        "typedef unsigned short uint16_t;\n"
+        "typedef unsigned int uint32_t;\n"
+        "typedef unsigned __INT64_TYPE__ uint64_t;\n"
+        "typedef __SIZE_TYPE__ size_t;\n"
+        "#define INT_MAX 2147483647\n"
+        "#define INT_MIN (-INT_MAX - 1)\n"
+        "#define INT64_MAX ((int64_t)((~(uint64_t)0) >> 1))\n"
+        "#define INT64_MIN (-INT64_MAX - 1)\n"
+        "#define UINT64_MAX (~(uint64_t)0)\n"
+        "#define UINT32_C(x) ((uint32_t)(x##U))\n"
+        "#define UINT64_C(x) ((uint64_t)(x##ULL))\n"
+        "#else\n"
+        "#include <stdint.h>\n"
+        "#include <limits.h>\n"
+        "#include <string.h>\n"
+        "#endif\n"
+        "%s"
+        "typedef _Bool (*pj_cmp)(const void *,double,double);\n"
+        "typedef double (*pj_math)(const void *,double);\n"
+        "typedef double (*pj_math2)(const void *,double,double);\n"
+        "typedef double (*pj_libm)(double);\n"
+        "typedef double (*pj_libm2)(double,double);\n"
+        "typedef float (*pj_libmf)(float);\n"
+        "typedef float (*pj_libm2f)(float,float);\n"
+        "typedef double (*pj_libm3)(double,double,double);\n"
+        "typedef float (*pj_libm3f)(float,float,float);\n"
+        "typedef double (*pj_ldexpd)(double,int);\n"
+        "typedef float (*pj_ldexpf)(float,int);\n"
+        "typedef _Bool (*pj_predf)(float);\n"
+        "typedef _Bool (*pj_predd)(double);\n"
+        "typedef _Bool (*pj_pred)(const void *,double);\n"
+        "typedef uint64_t (*pj_iop)(const void *,uint64_t,uint64_t,int *);\n"
+        "typedef uint64_t (*pj_checked)(const void *,uint64_t,uint64_t,uint64_t,int *);\n"
+        "%s"
         "#define pj_pack_f32(x) ((uint64_t)((union { float f; uint32_t u; }){ .f = (x) }).u)\n"
         "#define pj_pack_f64(x) (((union { double f; uint64_t u; }){ .f = (x) }).u)\n"
         "#define pj_unpack_f32(x) (((union { uint32_t u; float f; }){ .u = (uint32_t)(x) }).f)\n"
@@ -3069,6 +3255,8 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
         "int %s(const void *const *inputs, void *output, %s count) {\n"
         "if (count < 0) return -1;\n"
         "return inputs[%d] ? pj_masked(inputs,output,count) : pj_unmasked(inputs,output,count); }\n",
+        libm_decls,
+        arith_table_decl,
         unmasked_func.text ? unmasked_func.text : "",
         entry_count_type,
         scalar ? "" : "if (count <= 0) return 0;\n",
@@ -3127,7 +3315,35 @@ void dsl_menudet_prepare_jit_constants(me_dsl_compiled_program *p,
     dsl_try_prepare_jit_runtime(p);
 }
 
+bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *p) {
+#ifndef __EMSCRIPTEN__
+    if (!p || p->jit_neon_fn ||
+        p->semantic_profile != ME_DSL_PROFILE_MENUDET_0_1 ||
+        p->jit_request_mode != ME_JIT_ON ||
+        !p->guaranteed_return ||
+        p->compile_ndims < 0 || p->compile_ndims > ME_DSL_MAX_NDIM ||
+        p->vars.count > ME_MAX_VARS ||
+        p->compiler != ME_DSL_COMPILER_LIBTCC ||
+        p->fp_mode != ME_DSL_FP_STRICT || p->output_is_scalar ||
+        p->uses_ndim || p->uses_flat_idx || p->uses_i_mask || p->uses_n_mask) {
+        return false;
+    }
+    pj_arith_dag dag = {0};
+    const char *reason = NULL;
+    if (!pj_match_arith_block(&dag, p, &reason)) {
+        return false;
+    }
+    return dsl_menudet_try_emit_neon(p, &dag);
+#else
+    (void)p;
+    return false;
+#endif
+}
+
 void dsl_menudet_prepare_jit(me_dsl_compiled_program *p) {
+    if (dsl_menudet_try_prepare_neon(p)) {
+        return;
+    }
     dsl_menudet_prepare_jit_source(p);
     dsl_try_prepare_jit_runtime(p);
 }

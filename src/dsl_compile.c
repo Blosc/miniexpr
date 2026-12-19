@@ -2002,6 +2002,7 @@ static void dsl_try_build_jit_ir(dsl_compile_ctx *ctx, const me_dsl_program *par
     program->jit_param_bindings = NULL;
     program->jit_nparams = 0;
     program->jit_kernel_fn = NULL;
+    dsl_menudet_neon_free(program);
 #if ME_USE_LIBTCC_FALLBACK
     if (program->jit_tcc_state) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__EMSCRIPTEN__)

@@ -260,6 +260,9 @@ typedef struct {
     me_dsl_jit_param_binding *jit_param_bindings;
     int jit_nparams;
     me_dsl_jit_kernel_fn jit_kernel_fn;
+    me_dsl_jit_kernel_fn jit_neon_fn;
+    void *jit_neon_mem;
+    size_t jit_neon_mem_size;
     void *jit_dl_handle;
     void *jit_tcc_state;
     uint64_t jit_runtime_key;

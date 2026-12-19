@@ -1,0 +1,70 @@
+/*********************************************************************
+  Blosc - Blocked Shuffling and Compression Library
+
+  Copyright (c) 2025-2026  Blosc Development Team <blosc@blosc.org>
+  https://blosc.org
+  License: BSD 3-Clause (see LICENSE.txt)
+
+  See LICENSE.txt for details about copyright and rights to use.
+**********************************************************************/
+
+#ifndef MINIEXPR_DSL_MENUDET_NEON_H
+#define MINIEXPR_DSL_MENUDET_NEON_H
+
+#include "dsl_compile_internal.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#define ME_PJ_ARITH_MAX_NODES 128
+
+typedef enum {
+    PJ_ARITH_NODE_VAR,
+    PJ_ARITH_NODE_UNIFORM_VAR,
+    PJ_ARITH_NODE_UNIFORM_CONVERSION,
+    PJ_ARITH_NODE_INTEGER_WIDEN,
+    PJ_ARITH_NODE_LITERAL,
+    PJ_ARITH_NODE_UNARY,
+    PJ_ARITH_NODE_BINARY,
+    PJ_ARITH_NODE_COMPARE
+} pj_arith_node_kind;
+
+typedef struct {
+    const me_expr *expr;
+    pj_arith_node_kind kind;
+    int op;          /* unary: 0=neg; binary: 0=add, 1=sub, 2=mul, 3=div */
+    int left;
+    int right;
+    bool uniform;
+    int uses;
+    int temp_slot;
+    int var_index;
+    int scalar_id;
+    uint64_t lit_bits; /* exact IEEE-754 bit pattern for floating literals */
+} pj_arith_node;
+
+typedef struct {
+    pj_arith_node nodes[ME_PJ_ARITH_MAX_NODES];
+    int count;
+    int root;
+    int ntemps;
+    int nnodes;
+    int uniform_ops;
+    me_dtype dtype;
+    const char *carrier;
+    const char *carrier_type;
+    const char *var_type;
+    int strip;
+} pj_arith_dag;
+
+/* Returns true and populates program->jit_neon_fn / jit_neon_mem /
+ * jit_neon_mem_size and program->jit_kernel_fn when eligible. */
+bool dsl_menudet_try_emit_neon(me_dsl_compiled_program *program, const pj_arith_dag *dag);
+
+/* Releases executable memory owned by program->jit_neon_mem, if any. */
+void dsl_menudet_neon_free(me_dsl_compiled_program *program);
+
+/* Convenience entry point matching the compiled program's straight-line
+ * arithmetic block directly and emitting ARM64 NEON when eligible. */
+bool dsl_menudet_try_prepare_neon(me_dsl_compiled_program *program);
+
+#endif
