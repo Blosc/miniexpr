@@ -435,8 +435,8 @@ static void v_int_cmp_raw(x64_buf *b, int kind, int dst, int va, int vb, int sz,
                           bool is_unsigned, int allones_reg, int bias_reg, int tmp_reg) {
     me_cmp_kind ck = (me_cmp_kind)kind;
     bool need_gt = (ck != ME_CMP_EQ && ck != ME_CMP_NE);
-    int lhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? vb : va;
-    int rhs = (ck == ME_CMP_LT || ck == ME_CMP_LE) ? va : vb;
+    int lhs = (ck == ME_CMP_LT || ck == ME_CMP_GE) ? vb : va;
+    int rhs = (ck == ME_CMP_LT || ck == ME_CMP_GE) ? va : vb;
     bool invert = (ck == ME_CMP_NE || ck == ME_CMP_LE || ck == ME_CMP_GE);
     if (!need_gt) {
         if (sz == 3) {
@@ -467,6 +467,8 @@ static void v_int_cmp_raw(x64_buf *b, int kind, int dst, int va, int vb, int sz,
     }
     if (invert) v_pxor(b, dst, dst, allones_reg);
 }
+static bool emit_uniform_int_to_fp(x64_buf *b, int dst, int gp_ptr, me_dtype src, int is_f64);
+
 static bool v_emit_array_convert(x64_buf *b, int dst, int ptr, int32_t disp,
                                  me_dtype src, me_dtype dst_dt, bool scalar_lane) {
     bool dst_f = (dst_dt == ME_FLOAT32 || dst_dt == ME_FLOAT64);
@@ -540,7 +542,7 @@ static bool v_emit_array_convert(x64_buf *b, int dst, int ptr, int32_t disp,
         case ME_UINT32: opc = 0x35; break;
         default: return false;
     }
-    emit_vex3(b, 2, 0, 1, 1, 0, dst, 0, ptr); /* vpmovsx*/vpmovzx* ymm, [ptr+disp] */
+    emit_vex3(b, 2, 0, 1, 1, 0, dst, 0, ptr); /* vpmovsx/vpmovzx ymm, [ptr+disp] */
     e8(b, opc); emit_modrm_disp(b, dst, ptr, disp);
     if (dst_dt == ME_FLOAT32) {
         emit_vex3(b, 1, 0, 1, 0, 0, dst, 0, dst); /* vcvtdq2ps ymm, ymm */
@@ -1227,7 +1229,9 @@ static bool dtype_avx2_info(me_dtype d, bool *is_float, int *sz) {
 }
 
 bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *dag) {
-    if (!p || !dag || !dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX2_FUSED")) return false;
+    if (!p || !dag) return false;
+    if (dsl_menudet_try_emit_avx512(p, dag)) return true;
+    if (!dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX2_FUSED")) return false;
     if (!cpu_has_avx2()) return false;
     if (p->compiler != ME_DSL_COMPILER_LIBTCC || p->fp_mode != ME_DSL_FP_STRICT) return false;
     if (p->output_is_scalar || p->uses_ndim || p->uses_flat_idx ||

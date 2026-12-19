@@ -44,6 +44,7 @@ set(MINIEXPR_SOURCES
   src/dsl_menudet_jit.c
   src/dsl_menudet_neon.c
   src/dsl_menudet_avx2.c
+  src/dsl_menudet_avx512.c
   src/dsl_menudet_math_fuse.c
   src/dsl_compare.c
   src/dsl_jit_ir.c
