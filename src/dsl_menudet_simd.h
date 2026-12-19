@@ -83,11 +83,40 @@ static inline bool dsl_menudet_simd_env_enabled(const char *arch_env) {
  * jit_simd_mem_size and program->jit_kernel_fn when eligible. */
 bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *program, const pj_arith_dag *dag);
 
-/* Releases executable memory owned by program->jit_simd_mem, if any. */
+/* Compiles dag directly to an executable function without mutating program.
+ * Used by Phase B (math fusion) and Phase E (reduction fusion). */
+bool dsl_menudet_emit_subdag_simd(const me_dsl_compiled_program *program,
+                                  const pj_arith_dag *dag,
+                                  int n_stage_inputs,
+                                  me_dsl_jit_kernel_fn *out_fn,
+                                  void **out_mem,
+                                  size_t *out_mem_size);
+
+/* Optional x86-64 AVX-512 backend tried before AVX2 when available. */
+bool dsl_menudet_try_emit_avx512(me_dsl_compiled_program *program, const pj_arith_dag *dag);
+
+/* Releases executable memory owned by program->jit_simd_mem or jit_fused_plan. */
 void dsl_menudet_simd_free(me_dsl_compiled_program *program);
+void dsl_menudet_free_exec_mem(void *mem, size_t size);
+
+/* Phase B (math+arith fusion) and Phase E (reduction+arith fusion). */
+bool dsl_menudet_try_prepare_math_fuse(me_dsl_compiled_program *program);
+bool dsl_menudet_try_prepare_reduce_fuse(me_dsl_compiled_program *program);
+int dsl_menudet_eval_fused_plan(const me_dsl_compiled_program *program,
+                                const void *const *inputs,
+                                void *output,
+                                int64_t count,
+                                const uint8_t *mask,
+                                const me_eval_params *params,
+                                bool *out_fallback);
+void dsl_menudet_fused_plan_free(me_dsl_compiled_program *program);
 
 /* Convenience entry point matching the compiled program's straight-line
  * arithmetic block directly and emitting fused SIMD when eligible. */
 bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *program);
+
+/* Helper exposed from dsl_menudet_jit.c to match a single expression into dag. */
+bool dsl_menudet_match_expr_dag(pj_arith_dag *dag, const me_dsl_compiled_program *program,
+                                const me_expr *expr, const char **reason);
 
 #endif

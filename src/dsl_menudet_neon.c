@@ -1283,8 +1283,35 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     return true;
 }
 
+bool dsl_menudet_emit_subdag_simd(const me_dsl_compiled_program *p,
+                                  const pj_arith_dag *dag,
+                                  int n_stage_inputs,
+                                  me_dsl_jit_kernel_fn *out_fn,
+                                  void **out_mem,
+                                  size_t *out_mem_size) {
+    if (!p || !dag || !out_fn || !out_mem || !out_mem_size) return false;
+    me_dsl_compiled_program tmp = *p;
+    tmp.n_inputs = n_stage_inputs;
+    tmp.jit_simd_mem = NULL;
+    tmp.jit_simd_mem_size = 0;
+    tmp.jit_simd_fn = NULL;
+    tmp.jit_kernel_fn = NULL;
+    tmp.jit_fused_plan = NULL;
+    tmp.output_is_scalar = false;
+    if (!dsl_menudet_try_emit_simd(&tmp, dag)) return false;
+    *out_fn = tmp.jit_simd_fn;
+    *out_mem = tmp.jit_simd_mem;
+    *out_mem_size = tmp.jit_simd_mem_size;
+    return true;
+}
+
+void dsl_menudet_free_exec_mem(void *mem, size_t size) {
+    if (mem && size > 0) munmap(mem, size);
+}
+
 void dsl_menudet_simd_free(me_dsl_compiled_program *p) {
     if (!p) return;
+    dsl_menudet_fused_plan_free(p);
     if (p->jit_simd_mem && p->jit_simd_mem_size > 0) {
         munmap(p->jit_simd_mem, p->jit_simd_mem_size);
     }
@@ -1301,8 +1328,23 @@ bool dsl_menudet_try_emit_simd(me_dsl_compiled_program *p, const pj_arith_dag *d
     return false;
 }
 
+bool dsl_menudet_emit_subdag_simd(const me_dsl_compiled_program *p,
+                                  const pj_arith_dag *dag,
+                                  int n_stage_inputs,
+                                  me_dsl_jit_kernel_fn *out_fn,
+                                  void **out_mem,
+                                  size_t *out_mem_size) {
+    (void)p; (void)dag; (void)n_stage_inputs;
+    (void)out_fn; (void)out_mem; (void)out_mem_size;
+    return false;
+}
+
+void dsl_menudet_free_exec_mem(void *mem, size_t size) {
+    (void)mem; (void)size;
+}
+
 void dsl_menudet_simd_free(me_dsl_compiled_program *p) {
-    (void)p;
+    dsl_menudet_fused_plan_free(p);
 }
 
 #endif

@@ -1051,6 +1051,131 @@ static void check_phase_a_coverage(void) {
     }
 }
 
+static void check_phase_b_math_fuse(void) {
+    const size_t lengths[] = {0, 1, 7, 255, 256, 257, 1025};
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    /* Accelerated math declines TCC when math-fuse is disabled via env. */
+    opts.execution = ME_EXEC_PREFER_JIT;
+    opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT;
+    opts.inherit_environment = false;
+#if defined(__APPLE__)
+    opts.math_backend = ME_MATH_ACCELERATE;
+#elif defined(ME_USE_SLEEF)
+    opts.math_backend = ME_MATH_SLEEF;
+#endif
+    me_run_options r_ref = ME_RUN_OPTIONS_INITIALIZER; r_ref.execution = ME_RUN_INTERPRET;
+
+    const char *f32_exprs[] = {
+        "def k(x, a, b, c, d):\n    return a * sin(b * x + c) + d\n",
+        "def k(x, a, b, c, d):\n    return exp(-x * x)\n",
+        "def k(x, a, b, c, d):\n    return sin(x) * sin(x) + cos(x) * cos(x)\n",
+        "def k(x, a, b, c, d):\n    return log(x * x + float32(1.0))\n",
+    };
+    const char *f64_exprs[] = {
+        "def k(x, a, b, c, d):\n    return a * sin(b * x + c) + d\n",
+        "def k(x, a, b, c, d):\n    return exp(-x * x)\n",
+        "def k(x, a, b, c, d):\n    return sin(x) * sin(x) + cos(x) * cos(x)\n",
+        "def k(x, a, b, c, d):\n    return log(x * x + float64(1.0))\n",
+    };
+    float fa = 1.5f, fb = 0.75f, fc = -0.25f, fd = 2.0f;
+    double da = 1.5, db = 0.75, dc = -0.25, dd = 2.0;
+    float *fx = malloc(1025 * 4), *fo = malloc(1025 * 4), *fr = malloc(1025 * 4);
+    double *dx = malloc(1025 * 8), *do_ = malloc(1025 * 8), *dr = malloc(1025 * 8);
+    uint8_t *mask = malloc(1025);
+    assert(fx && fo && fr && dx && do_ && dr && mask);
+    for (size_t i = 0; i < 1025; i++) {
+        fx[i] = (i == 0) ? -0.0f : (i == 3) ? NAN : (i == 5) ? INFINITY : (i == 6) ? -INFINITY :
+                (float)((int)(i % 61) - 30) * 0.125f;
+        dx[i] = (double)fx[i];
+        mask[i] = (uint8_t)(i % 3 != 0);
+    }
+
+    for (int ei = 0; ei < 4; ei++) {
+        me_input_spec in32 = {"x", ME_FLOAT32, 0};
+        me_capture c32[4] = {
+            {{"a", ME_FLOAT32, 0}, &fa, ME_CAPTURE_TYPED},
+            {{"b", ME_FLOAT32, 0}, &fb, ME_CAPTURE_TYPED},
+            {{"c", ME_FLOAT32, 0}, &fc, ME_CAPTURE_TYPED},
+            {{"d", ME_FLOAT32, 0}, &fd, ME_CAPTURE_TYPED},
+        };
+        me_signature s32 = ME_SIGNATURE_INITIALIZER;
+        s32.inputs = &in32; s32.ninputs = 1; s32.captures = c32; s32.ncaptures = 4;
+        s32.output_dtype = ME_FLOAT32; s32.cardinality = ME_ELEMENTWISE;
+        me_kernel *k = NULL; me_error err = {0};
+        assert(me_prepare_menudet("0.2", f32_exprs[ei], &s32, &opts, &k, &err) == ME_SUCCESS && k);
+#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
+        if (k->program->math_dispatch.accelerated &&
+            !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_MATH_FUSED") &&
+            !getenv("ME_DSL_JIT_NEON_FUSED") && !getenv("ME_DSL_JIT_AVX2_FUSED")) {
+            assert(k->program->jit_fused_plan != NULL);
+        }
+#endif
+        for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); li++) {
+            size_t n = lengths[li];
+            me_buffer bin = {fx, n * 4};
+            me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
+            assert(me_eval_block(k, &bin, 1, (me_mut_buffer){fr, n * 4}, &blk, &r_ref, &err) == ME_SUCCESS);
+            assert(me_eval_block(k, &bin, 1, (me_mut_buffer){fo, n * 4}, &blk, NULL, &err) == ME_SUCCESS);
+            for (size_t i = 0; i < n; i++) {
+                if (isnan(fr[i])) assert(isnan(fo[i]));
+                else assert(memcmp(&fo[i], &fr[i], 4) == 0);
+            }
+            if (n > 0) {
+                blk.valid_mask = mask;
+                blk.valid_mask_capacity = n;
+                assert(me_eval_block(k, &bin, 1, (me_mut_buffer){fr, n * 4}, &blk, &r_ref, &err) == ME_SUCCESS);
+                assert(me_eval_block(k, &bin, 1, (me_mut_buffer){fo, n * 4}, &blk, NULL, &err) == ME_SUCCESS);
+                for (size_t i = 0; i < n; i++) {
+                    if (!mask[i]) continue;
+                    if (isnan(fr[i])) assert(isnan(fo[i]));
+                    else assert(memcmp(&fo[i], &fr[i], 4) == 0);
+                }
+            }
+        }
+        me_kernel_free(k);
+
+        me_input_spec in64 = {"x", ME_FLOAT64, 0};
+        me_capture c64[4] = {
+            {{"a", ME_FLOAT64, 0}, &da, ME_CAPTURE_TYPED},
+            {{"b", ME_FLOAT64, 0}, &db, ME_CAPTURE_TYPED},
+            {{"c", ME_FLOAT64, 0}, &dc, ME_CAPTURE_TYPED},
+            {{"d", ME_FLOAT64, 0}, &dd, ME_CAPTURE_TYPED},
+        };
+        me_signature s64 = ME_SIGNATURE_INITIALIZER;
+        s64.inputs = &in64; s64.ninputs = 1; s64.captures = c64; s64.ncaptures = 4;
+        s64.output_dtype = ME_FLOAT64; s64.cardinality = ME_ELEMENTWISE;
+        k = NULL;
+        assert(me_prepare_menudet("0.2", f64_exprs[ei], &s64, &opts, &k, &err) == ME_SUCCESS && k);
+        for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); li++) {
+            size_t n = lengths[li];
+            me_buffer bin = {dx, n * 8};
+            me_block blk = ME_BLOCK_INITIALIZER; blk.nitems = n;
+            assert(me_eval_block(k, &bin, 1, (me_mut_buffer){dr, n * 8}, &blk, &r_ref, &err) == ME_SUCCESS);
+            assert(me_eval_block(k, &bin, 1, (me_mut_buffer){do_, n * 8}, &blk, NULL, &err) == ME_SUCCESS);
+            for (size_t i = 0; i < n; i++) {
+                if (isnan(dr[i])) assert(isnan(do_[i]));
+                else assert(memcmp(&do_[i], &dr[i], 8) == 0);
+            }
+        }
+        me_kernel_free(k);
+    }
+
+    /* Scalar math policy must NOT activate math-fuse. */
+    {
+        me_prepare_options sopts = opts;
+        sopts.math_backend = ME_MATH_SYSTEM;
+        me_input_spec in32 = {"x", ME_FLOAT32, 0};
+        me_signature s32 = ME_SIGNATURE_INITIALIZER;
+        s32.inputs = &in32; s32.ninputs = 1; s32.output_dtype = ME_FLOAT32; s32.cardinality = ME_ELEMENTWISE;
+        me_kernel *k = NULL; me_error err = {0};
+        assert(me_prepare_menudet("0.2", "def k(x):\n    return exp(-x * x)\n", &s32, &sopts, &k, &err) == ME_SUCCESS && k);
+        assert(k->program->jit_fused_plan == NULL);
+        me_kernel_free(k);
+    }
+    free(fx); free(fo); free(fr); free(dx); free(do_); free(dr); free(mask);
+}
+
 int main(void) {
     const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025};
     const char *ab[] = {"a", "b"};
@@ -1128,6 +1253,7 @@ int main(void) {
     check_multithreaded();
     check_cc_loop_and_dead_fp_flags();
     check_phase_a_coverage();
+    check_phase_b_math_fuse();
     printf("test_dsl_menudet_neon: ALL PASSED\n");
     return 0;
 }

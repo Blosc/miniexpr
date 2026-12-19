@@ -14,6 +14,7 @@
 #include "dsl_menudet_fp.h"
 #include "dsl_menudet_expr.h"
 #include "dsl_menudet_batch.h"
+#include "dsl_menudet_simd.h"
 #include "functions-simd.h"
 
 #include "functions.h"
@@ -1623,6 +1624,31 @@ static int dsl_eval_program_impl(const me_dsl_compiled_program *program,
          * reduction must traverse the original group, not that synthetic slot. */
         int jit_nitems = program->output_is_scalar ? group_nitems : nitems;
         if (n_vars && !vars_block) return ME_EVAL_ERR_VAR_MISMATCH;
+        if (program->jit_fused_plan) {
+            const void *fast_inputs[ME_MAX_VARS + 1];
+            for (int i = 0; i < n_vars; i++) {
+                if (jit_nitems && !vars_block[i]) return ME_EVAL_ERR_VAR_MISMATCH;
+                fast_inputs[i] = vars_block[i];
+            }
+            const uint8_t *mask = descriptor ? descriptor->valid_mask : NULL;
+            fast_inputs[n_vars] = mask;
+            bool fallback = false;
+            dsl_menudet_fp_state saved;
+            int rc = ME_EVAL_ERR_INVALID_ARG;
+            if (dsl_menudet_fp_begin(&saved)) {
+                rc = dsl_menudet_eval_fused_plan(program, fast_inputs, output_block,
+                                                 (int64_t)jit_nitems, mask, params, &fallback);
+                if (!dsl_menudet_fp_end(&saved)) rc = ME_EVAL_ERR_INVALID_ARG;
+            }
+            if (!fallback) {
+                if (rc == ME_EVAL_SUCCESS && descriptor && descriptor->actual_backend) {
+                    *descriptor->actual_backend = ME_BACKEND_JIT;
+                }
+                return rc == ME_EVAL_SUCCESS ? ME_EVAL_SUCCESS : ME_EVAL_ERR_INVALID_ARG;
+            }
+            /* Masked/unsupported dynamic case falls through to interpreter below. */
+            goto skip_jit_fused_fallback;
+        }
         if (program->jit_simd_fn && !program->output_is_scalar) {
             const void *fast_inputs[ME_MAX_VARS + 1];
             for (int i = 0; i < n_vars; i++) {
@@ -1735,6 +1761,7 @@ static int dsl_eval_program_impl(const me_dsl_compiled_program *program,
         return rc == ME_EVAL_SUCCESS || rc == ME_EVAL_ERR_OOM ||
                rc == ME_DSL_MENUDET_ERR_NEG_INT_POW ? rc : ME_EVAL_ERR_INVALID_ARG;
     }
+skip_jit_fused_fallback:;
     int64_t current_cap = program->has_while ? dsl_while_max_iters() : 0;
     if (current_cap < 0) current_cap = 0;
     bool jit_cap_matches = !program->jit_ir || !program->jit_ir->has_while ||

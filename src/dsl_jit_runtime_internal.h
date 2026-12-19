@@ -263,6 +263,7 @@ typedef struct {
     me_dsl_jit_kernel_fn jit_simd_fn;
     void *jit_simd_mem;
     size_t jit_simd_mem_size;
+    void *jit_fused_plan;
     void *jit_dl_handle;
     void *jit_tcc_state;
     uint64_t jit_runtime_key;

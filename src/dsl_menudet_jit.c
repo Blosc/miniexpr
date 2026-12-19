@@ -3661,25 +3661,65 @@ void dsl_menudet_prepare_jit_constants(me_dsl_compiled_program *p,
     dsl_try_prepare_jit_runtime(p);
 }
 
+bool dsl_menudet_match_expr_dag(pj_arith_dag *dag, const me_dsl_compiled_program *p,
+                                const me_expr *expr, const char **reason) {
+    if (!dag || !p || !expr) {
+        if (reason) *reason = "invalid";
+        return false;
+    }
+    const char *local_reason = NULL;
+    const char **rp = reason ? reason : &local_reason;
+    memset(dag, 0, sizeof(*dag));
+    bool comparison = is_comparison_node(expr) && expr->dtype == ME_BOOL && ARITY(expr->type) == 2;
+    dag->dtype = comparison ? ((const me_expr *)expr->parameters[0])->dtype : expr->dtype;
+    if (dag->dtype == ME_FLOAT64) {
+        dag->carrier = "f64"; dag->carrier_type = "double"; dag->var_type = "double"; dag->strip = 512;
+    } else if (dag->dtype == ME_FLOAT32) {
+        dag->carrier = "f32"; dag->carrier_type = "float"; dag->var_type = "float"; dag->strip = 1024;
+    } else if (dag->dtype == ME_INT64 || dag->dtype == ME_UINT64) {
+        dag->carrier = "u64"; dag->carrier_type = "uint64_t"; dag->var_type = pj_type(dag->dtype); dag->strip = 512;
+    } else if (dag->dtype == ME_INT32 || dag->dtype == ME_UINT32) {
+        dag->carrier = "u32"; dag->carrier_type = "uint32_t"; dag->var_type = pj_type(dag->dtype); dag->strip = 1024;
+    } else if (dag->dtype == ME_INT16 || dag->dtype == ME_UINT16) {
+        dag->carrier = "u16"; dag->carrier_type = "uint16_t"; dag->var_type = pj_type(dag->dtype); dag->strip = 2048;
+    } else if (dag->dtype == ME_INT8 || dag->dtype == ME_UINT8) {
+        dag->carrier = "u8"; dag->carrier_type = "uint8_t"; dag->var_type = pj_type(dag->dtype); dag->strip = 4096;
+    } else {
+        *rp = "mixed-dtype";
+        return false;
+    }
+    int root_idx = pj_arith_find_or_add_node(dag, p, expr, NULL, rp);
+    if (root_idx < 0) return false;
+    dag->root = root_idx;
+    dag->nnodes = dag->count;
+    return true;
+}
+
 bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
 #ifndef __EMSCRIPTEN__
-    if (!p || p->jit_simd_fn ||
+    if (!p || p->jit_simd_fn || p->jit_fused_plan ||
         p->semantic_profile != ME_DSL_PROFILE_MENUDET_0_1 ||
         p->jit_request_mode != ME_JIT_ON ||
         !p->guaranteed_return ||
         p->compile_ndims < 0 || p->compile_ndims > ME_DSL_MAX_NDIM ||
         p->vars.count > ME_MAX_VARS ||
         p->compiler != ME_DSL_COMPILER_LIBTCC ||
-        p->fp_mode != ME_DSL_FP_STRICT || p->output_is_scalar ||
+        p->fp_mode != ME_DSL_FP_STRICT ||
         p->uses_ndim || p->uses_flat_idx || p->uses_i_mask || p->uses_n_mask) {
         return false;
     }
-    pj_arith_dag dag = {0};
-    const char *reason = NULL;
-    if (!pj_match_arith_block(&dag, p, &reason)) {
+    if (!p->output_is_scalar) {
+        pj_arith_dag dag = {0};
+        const char *reason = NULL;
+        if (pj_match_arith_block(&dag, p, &reason) && dsl_menudet_try_emit_simd(p, &dag)) {
+            return true;
+        }
+        if (dsl_menudet_try_prepare_math_fuse(p)) {
+            return true;
+        }
         return false;
     }
-    return dsl_menudet_try_emit_simd(p, &dag);
+    return false;
 #else
     (void)p;
     return false;
