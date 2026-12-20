@@ -447,7 +447,8 @@ static me_status kernel_prepare(const char *version, const char *source,
             }
         }
     }
-    if (status == ME_SUCCESS && kernel->program && kernel->program->jit_request_mode == ME_JIT_ON) {
+    me_jit_mode request = kernel->program ? kernel->program->jit_request_mode : ME_JIT_OFF;
+    if (status == ME_SUCCESS && (request == ME_JIT_ON || request == ME_JIT_AUTO)) {
         dsl_menudet_fp_state saved;
         if (!dsl_menudet_fp_begin(&saved)) {
             status = kernel_error(error, ME_ERR_UNSUPPORTED, "cannot establish nearest rounding preparing JIT");
@@ -456,7 +457,7 @@ static me_status kernel_prepare(const char *version, const char *source,
         /* Capture specialization follows typing: an annotated formerly weak
          * capture may now be strong. Never invoke a compiler for a rejected
          * result contract. */
-        if (!kernel->program->jit_c_source) {
+        if (request == ME_JIT_ON && !kernel->program->jit_c_source) {
             int64_t values[ME_MAX_VARS] = {0};
             bool known[ME_MAX_VARS] = {false};
             bool any = false;
@@ -470,7 +471,8 @@ static me_status kernel_prepare(const char *version, const char *source,
             }
             if (any) dsl_menudet_prepare_jit_constants_source(kernel->program, values, known);
         }
-        if (!dsl_program_has_jit(kernel->program) && !dsl_menudet_try_prepare_simd(kernel->program)) {
+        if (!dsl_program_has_jit(kernel->program) && !dsl_menudet_try_prepare_simd(kernel->program) &&
+            request == ME_JIT_ON) {
             dsl_try_prepare_jit_runtime(kernel->program);
         }
         if (!dsl_menudet_fp_end(&saved)) {

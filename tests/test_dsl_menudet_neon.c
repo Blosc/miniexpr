@@ -40,6 +40,31 @@ static bool expect_simd(void) {
 #endif
 }
 
+static void check_auto_expression(void) {
+    const char *override = getenv("ME_DSL_JIT");
+    if (override && *override && strcmp(override, "0")) return;
+    me_input_spec inputs[] = {{"x", ME_FLOAT64, 0}, {"y", ME_FLOAT64, 0}};
+    me_signature sig = ME_SIGNATURE_INITIALIZER;
+    sig.inputs = inputs;
+    sig.ninputs = 2;
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_AUTO;
+    opts.jit_compiler = ME_COMPILER_TCC;
+    const char *src = "def k(x, y):\n    return x + (y - 1)\n";
+    me_kernel *k = NULL;
+    assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, NULL) == ME_SUCCESS);
+    assert(me_kernel_has_jit(k) == ((!override || !*override) && expect_simd()));
+    assert(!k->program->jit_c_source);
+    me_kernel_free(k);
+
+    /* A logical index rules out direct SIMD. AUTO must not fall through to C. */
+    sig.context_ndim = 1;
+    src = "def k(x, y):\n    return x + y + _i0\n";
+    assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, NULL) == ME_SUCCESS);
+    assert(!me_kernel_has_jit(k) && !k->program->jit_c_source);
+    me_kernel_free(k);
+}
+
 static void check_f32(const char *name, const char *src,
                       int ninputs, const char *const *in_names,
                       int ncaps, const char *const *cap_names, const float *cap_vals,
@@ -1510,6 +1535,7 @@ static void check_phase_e_reductions(void) {
 }
 
 int main(void) {
+    check_auto_expression();
     const size_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025};
     const char *ab[] = {"a", "b"};
     const char *x_only[] = {"x"};

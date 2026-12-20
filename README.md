@@ -102,7 +102,9 @@ int me_compile_nd_jit_options(const char *expression, const me_variable *variabl
   - `ME_JIT_DEFAULT` (`0`): Default policy.
   - `ME_JIT_ON` (`1`): Prefer runtime JIT preparation.
   - `ME_JIT_OFF` (`2`): Skip runtime JIT preparation.
-  - `ME_JIT_AUTO` (`3`): Interpret simple single-expression paths and prefer JIT for multi-statement programs.
+  - `ME_JIT_AUTO` (`3`) tries direct SIMD for eligible single-return Menudet expressions
+    and otherwise interprets them. This avoids starting a C compiler for an expression.
+    Multi-statement programs and explicit compiler pragmas still prefer JIT.
 - `me_compile_nd_jit_options()` accepts per-call compilation settings (`compiler`, `cflags`, `cache_dir`, `trace`, `math_backend`) without altering environment variables.
 
 ### Evaluation

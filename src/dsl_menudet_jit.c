@@ -4149,13 +4149,13 @@ bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
 #ifndef __EMSCRIPTEN__
     if (!p || p->jit_simd_fn || p->jit_fused_plan ||
         p->semantic_profile != ME_DSL_PROFILE_MENUDET_0_1 ||
-        p->jit_request_mode != ME_JIT_ON ||
+        (p->jit_request_mode != ME_JIT_ON && p->jit_request_mode != ME_JIT_AUTO) ||
         !p->guaranteed_return ||
         p->compile_ndims < 0 || p->compile_ndims > ME_DSL_MAX_NDIM ||
         p->vars.count > ME_MAX_VARS ||
         p->compiler != ME_DSL_COMPILER_LIBTCC ||
         p->fp_mode != ME_DSL_FP_STRICT ||
-        !pj_compiler_flags_allowed() ||
+        !dsl_jit_runtime_enabled() || !pj_compiler_flags_allowed() ||
         p->uses_ndim || p->uses_flat_idx || p->uses_i_mask || p->uses_n_mask) {
         return false;
     }
@@ -4185,7 +4185,7 @@ bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
 }
 
 void dsl_menudet_prepare_jit(me_dsl_compiled_program *p) {
-    if (dsl_menudet_try_prepare_simd(p)) {
+    if (!p || dsl_menudet_try_prepare_simd(p) || p->jit_request_mode == ME_JIT_AUTO) {
         return;
     }
     dsl_menudet_prepare_jit_source(p);

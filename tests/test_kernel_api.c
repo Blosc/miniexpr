@@ -951,6 +951,15 @@ static void menudet_feature_options(void) {
     assert(!strcmp(me_kernel_sleef_accuracy(kernel), ""));
     assert(!strcmp(me_kernel_fp_mode(kernel), "strict"));
     me_kernel_free(kernel);
+    const char *jit_env = getenv("ME_DSL_JIT");
+    if (jit_env && !strcmp(jit_env, "0")) {
+        options.execution = ME_EXEC_PREFER_JIT;
+        options.jit_compiler = ME_COMPILER_TCC;
+        assert(me_prepare_menudet("0.1", "def k(x):\n    return x + 1\n", &sig,
+            &options, &kernel, NULL) == ME_SUCCESS);
+        assert(!me_kernel_has_jit(kernel));
+        me_kernel_free(kernel);
+    }
 }
 
 static void signature_errors(void) {

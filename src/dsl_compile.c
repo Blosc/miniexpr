@@ -3119,10 +3119,14 @@ static me_dsl_compiled_program *dsl_compile_program_profile_impl(const char *sou
         parsed->block.stmts[0]->kind == ME_DSL_STMT_RETURN;
     if (jit_mode == ME_JIT_AUTO) {
         const char *requested = getenv("ME_DSL_JIT");
-        bool explicit_compiler = parsed->compiler_explicit;
-        jit_mode = requested && requested[0] ?
-            (strcmp(requested, "0") ? ME_JIT_ON : ME_JIT_OFF) :
-            (program->expression_only && !explicit_compiler ? ME_JIT_OFF : ME_JIT_ON);
+        if (requested && requested[0]) {
+            jit_mode = strcmp(requested, "0") ? ME_JIT_ON : ME_JIT_OFF;
+        } else if (!program->expression_only || parsed->compiler_explicit) {
+            jit_mode = ME_JIT_ON;
+        } else if (!dsl_menudet_typed_profile(profile)) {
+            jit_mode = ME_JIT_OFF;
+        }
+        /* AUTO now means a typed expression may use direct SIMD only. */
     }
     {
         /* Resolve one immutable policy before any typed preparation or JIT
@@ -3158,7 +3162,7 @@ static me_dsl_compiled_program *dsl_compile_program_profile_impl(const char *sou
         }
     }
     program->integer_powers=declared && declared->integer_powers;
-    if (jit_mode == ME_JIT_ON || jit_mode == ME_JIT_OFF) {
+    if (jit_mode == ME_JIT_ON || jit_mode == ME_JIT_OFF || jit_mode == ME_JIT_AUTO) {
         program->jit_request_mode = (me_jit_mode)jit_mode;
     }
     else {
@@ -3650,8 +3654,8 @@ static me_dsl_compiled_program *dsl_compile_program_profile_impl(const char *sou
             program->menudet_ramp_start = ramp_start;
             program->menudet_ramp_step = ramp_step;
         }
-        if (defer_jit) dsl_menudet_prepare_jit_source(program);
-        else dsl_menudet_prepare_jit(program);
+        if (!defer_jit) dsl_menudet_prepare_jit(program);
+        else if (jit_mode != ME_JIT_AUTO) dsl_menudet_prepare_jit_source(program);
     }
 
     if (entry_point) {
