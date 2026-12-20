@@ -62,12 +62,12 @@ typedef struct {
     int tile_n;
     int n_tiles;
     int n_stages;
-    mf_stage stages[MF_MAX_STAGES];
     /* For kind == 1 (reduce_fuse) */
     me_reduce_kind reduce_kind;
     me_dtype arg_dtype;
     me_dtype acc_dtype;
     me_dtype out_dtype;
+    mf_stage stages[];  /* Reductions need just one stage. */
 } mf_plan;
 
 static bool rf_env_enabled(void) {
@@ -459,7 +459,7 @@ bool dsl_menudet_try_prepare_math_fuse(me_dsl_compiled_program *p) {
     if (p->output_dtype != root->dtype) return false;
     if (!mf_has_any_math_node(p, root, root->dtype, 0)) return false;
 
-    mf_plan *plan = calloc(1, sizeof(*plan));
+    mf_plan *plan = calloc(1, sizeof(*plan) + MF_MAX_STAGES * sizeof(mf_stage));
     if (!plan) return false;
     plan->kind = 0;
     plan->dtype = root->dtype;
@@ -538,7 +538,7 @@ bool dsl_menudet_try_prepare_reduce_fuse(me_dsl_compiled_program *p) {
     size_t mem_size = 0;
     if (!dsl_menudet_emit_subdag_simd(p, &dag, p->n_inputs, &fn, &mem, &mem_size)) return false;
 
-    mf_plan *plan = (mf_plan *)calloc(1, sizeof(*plan));
+    mf_plan *plan = calloc(1, sizeof(*plan) + sizeof(mf_stage));
     if (!plan) {
         dsl_menudet_free_exec_mem(mem, mem_size);
         return false;

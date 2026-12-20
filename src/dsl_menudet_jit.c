@@ -1886,7 +1886,7 @@ static bool pj_arith_bridge_enabled(void) {
 }
 
 static bool pj_arith_node_is_exact_widen(me_dtype src, me_dtype dst) {
-    if (src == ME_FLOAT32 && dst == ME_FLOAT64) return true;
+    /* Widening a signaling NaN from float to double can raise FE_INVALID. */
     if (dst == ME_FLOAT32) {
         return src == ME_INT8 || src == ME_UINT8 || src == ME_INT16 || src == ME_UINT16;
     }
@@ -3119,6 +3119,14 @@ static bool pj_block_uses_math(const me_dsl_compiled_program *p, const me_dsl_co
     return false;
 }
 
+/* Keep strict JIT qualification identical for direct SIMD and generated C. */
+static bool pj_compiler_flags_allowed(void) {
+    const char *flags = me_jit_option_value("CFLAGS"), *tcc = getenv("ME_DSL_JIT_TCC_OPTIONS");
+    bool optimization_only = flags && (!strcmp(flags, "-O0") || !strcmp(flags, "-O1") ||
+        !strcmp(flags, "-O2") || !strcmp(flags, "-O3") || !strcmp(flags, "-Os") || !strcmp(flags, "-Og"));
+    return (!flags || !*flags || optimization_only) && (!tcc || !*tcc);
+}
+
 static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *constants) {
     if (p) dsl_tracef("menudet jit prepare: request=%d profile=%d",p->jit_request_mode,p->semantic_profile);
     /* Elementwise statements, lane-local loops, and audited float reductions. ND logical
@@ -3152,10 +3160,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
     }
     /* User compiler switches can override strict flags, so fail closed rather
      * than claim qualification under arbitrary host toolchain configuration. */
-    const char *flags = me_jit_option_value("CFLAGS"), *tcc = getenv("ME_DSL_JIT_TCC_OPTIONS");
-    bool optimization_only = flags && (!strcmp(flags, "-O0") || !strcmp(flags, "-O1") ||
-        !strcmp(flags, "-O2") || !strcmp(flags, "-O3") || !strcmp(flags, "-Os") || !strcmp(flags, "-Og"));
-    if ((flags && *flags && !optimization_only) || (tcc && *tcc)) {
+    if (!pj_compiler_flags_allowed()) {
         dsl_tracef("menudet jit ineligible: explicit compiler flags");
         return;
     }
@@ -3538,7 +3543,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
 
     int used = snprintf(source,capacity,
         "/* menudet-1.1 lowering-r35 integral-math arith-bridge abi-r12 */\n"
-        "#if defined(__INT64_TYPE__) && defined(__SIZE_TYPE__)\n"
+        "#if defined(__INT64_TYPE__) && defined(__SIZE_TYPE__) && defined(__UINTPTR_TYPE__)\n"
         "typedef signed char int8_t;\n"
         "typedef short int16_t;\n"
         "typedef int int32_t;\n"
@@ -3548,6 +3553,7 @@ static void pj_prepare_source(me_dsl_compiled_program *p, const pj_constants *co
         "typedef unsigned int uint32_t;\n"
         "typedef unsigned __INT64_TYPE__ uint64_t;\n"
         "typedef __SIZE_TYPE__ size_t;\n"
+        "typedef __UINTPTR_TYPE__ uintptr_t;\n"
         "#define INT_MAX 2147483647\n"
         "#define INT_MIN (-INT_MAX - 1)\n"
         "#define INT64_MAX ((int64_t)((~(uint64_t)0) >> 1))\n"
@@ -4048,10 +4054,39 @@ static bool pj_match_loop_plan(pj_loop_plan *plan, const me_dsl_compiled_program
         }
     }
 
+    int ret_first = plan->n_nodes;
     int rn = pj_loop_match_expr(plan, p, ret_st->as.return_stmt.expr.expr, loop_var_idx,
                                 var_to_local, local_defined, false, 0);
     if (rn < 0) return false;
     plan->ret_node = rn;
+
+    /* A loop compare yields a branch condition or mask, never a floating-point value. */
+    for (int i = 0; i < plan->n_nodes; i++) {
+        if (plan->nodes[i].kind == PJ_LOOP_NODE_COMPARE && i != plan->break_cond) return false;
+    }
+
+    /* The counter has advanced past the last iteration on normal exit. Save its
+     * value on both paths if the result uses it, including a per-lane break. */
+    int saved_iter = -1;
+    for (int i = ret_first; i <= rn; i++) {
+        if (plan->nodes[i].kind != PJ_LOOP_NODE_ITER) continue;
+        if (saved_iter < 0) {
+            if (plan->n_locals >= ME_PJ_LOOP_MAX_LOCALS || plan->n_body >= ME_PJ_LOOP_MAX_ASSIGNS ||
+                plan->n_break_assign >= ME_PJ_LOOP_MAX_ASSIGNS) return false;
+            int iter = pj_loop_add_node(plan, &plan->nodes[i]);
+            if (iter < 0) return false;
+            saved_iter = plan->n_locals++;
+            pj_loop_assign save = {saved_iter, iter};
+            plan->body[plan->n_body++] = save;
+            plan->local_written_in_body |= (uint8_t)(1U << saved_iter);
+            if (plan->has_break) {
+                plan->break_assign[plan->n_break_assign++] = save;
+                plan->local_written_in_break |= (uint8_t)(1U << saved_iter);
+            }
+        }
+        plan->nodes[i].kind = PJ_LOOP_NODE_LOCAL;
+        plan->nodes[i].idx = saved_iter;
+    }
 
     /* Determine whether active-lane SIMD vectorization is guaranteed zero-flag-safe. */
     bool vec_ok = true;
@@ -4076,6 +4111,9 @@ static bool pj_match_loop_plan(pj_loop_plan *plan, const me_dsl_compiled_program
             finite_local[i] = false;
         }
     }
+    /* A mixed exit evaluates return and break expressions for other lanes too.
+     * Use the scalar loop when those operations could raise or read cleared inputs. */
+    if (plan->has_break && plan->nodes[rn].kind != PJ_LOOP_NODE_LOCAL) vec_ok = false;
     if (vec_ok && plan->has_break) {
         const pj_loop_node *cn = &plan->nodes[plan->break_cond];
         if (!pj_loop_node_zp(plan, cn->left, zp_local, finite_local, true, NULL) ||
@@ -4083,12 +4121,14 @@ static bool pj_match_loop_plan(pj_loop_plan *plan, const me_dsl_compiled_program
             vec_ok = false;
         }
         for (int i = 0; i < plan->n_break_assign && vec_ok; i++) {
-            if (!pj_loop_node_zp(plan, plan->break_assign[i].expr_node, zp_local, finite_local, true, NULL)) {
+            pj_loop_node_kind kind = plan->nodes[plan->break_assign[i].expr_node].kind;
+            if (kind == PJ_LOOP_NODE_BINARY || kind == PJ_LOOP_NODE_UNARY) {
                 vec_ok = false;
             }
         }
     }
-    for (int i = 0; i < plan->n_body && vec_ok; i++) {
+    /* Without a break every SIMD lane runs every iteration. */
+    for (int i = 0; plan->has_break && i < plan->n_body && vec_ok; i++) {
         if (!pj_loop_node_zp(plan, plan->body[i].expr_node, zp_local, finite_local, false, NULL)) {
             vec_ok = false;
         }
@@ -4115,6 +4155,7 @@ bool dsl_menudet_try_prepare_simd(me_dsl_compiled_program *p) {
         p->vars.count > ME_MAX_VARS ||
         p->compiler != ME_DSL_COMPILER_LIBTCC ||
         p->fp_mode != ME_DSL_FP_STRICT ||
+        !pj_compiler_flags_allowed() ||
         p->uses_ndim || p->uses_flat_idx || p->uses_i_mask || p->uses_n_mask) {
         return false;
     }

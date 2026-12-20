@@ -1195,6 +1195,55 @@ static void check_phase_b_math_fuse(void) {
     free(fx); free(fo); free(fr); free(dx); free(do_); free(dr); free(mask);
 }
 
+/* Alternate early exits with full trips, including a scalar tail. */
+static void check_strict_inactive_lanes(void) {
+    const char *cases[] = {
+        "    for i in range(3):\n        if x < 0.0:\n            break\n    return x\n",
+        "    s = x\n    for i in range(3):\n        if s < 0.0:\n            break\n"
+        "        s = s + x\n    return 1.0 / s\n",
+        "    s = x\n    for i in range(2):\n        if x < 0.0:\n"
+        "            s = x * x\n            break\n        s = x\n    return s\n",
+        "    s = x\n    for i in range(8, 2, -2):\n        if s < 0.0:\n"
+        "            break\n        s = s + x\n    return float64(i)\n",
+        "    s = x\n    for i in range(3):\n        s = s + x\n    return float64(s > 0.0)\n",
+        "    if x > 0.0:\n        return float64(y)\n    else:\n        return x\n",
+    };
+    double x[17], result[2][17];
+    float y[17];
+    for (int i = 0; i < 17; i++) {
+        x[i] = i % 2 ? 1e300 : -1.0;
+        uint32_t bits = i % 2 ? 0x3f800000 : 0x7f800001;  /* sNaN only on the untaken branch */
+        memcpy(y + i, &bits, sizeof(bits));
+    }
+    me_input_spec inputs[] = {{"x", ME_FLOAT64, 0}, {"y", ME_FLOAT32, 0}};
+    me_buffer buffers[] = {{x, sizeof(x)}, {y, sizeof(y)}};
+    me_signature sig = ME_SIGNATURE_INITIALIZER;
+    sig.inputs = inputs; sig.ninputs = 2; sig.output_dtype = ME_FLOAT64; sig.cardinality = ME_ELEMENTWISE;
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_PREFER_JIT; opts.jit_compiler = ME_COMPILER_TCC;
+    opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
+    me_block blk = ME_BLOCK_INITIALIZER;
+    blk.nitems = 17;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char src[512];
+        snprintf(src, sizeof(src), "def k(x, y):\n%s", cases[i]);
+        me_kernel *k = NULL;
+        me_error err = {0};
+        assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
+        me_fp_status flags[2] = {{0}};
+        for (int j = 0; j < 2; j++) {
+            me_run_options run = ME_RUN_OPTIONS_INITIALIZER;
+            run.execution = j ? ME_RUN_INTERPRET : ME_RUN_PREPARED;
+            run.fp_status = &flags[j];
+            me_mut_buffer out = {result[j], sizeof(result[j])};
+            assert(me_eval_block(k, buffers, 2, out, &blk, &run, &err) == ME_SUCCESS);
+        }
+        assert(memcmp(result[0], result[1], sizeof(result[0])) == 0);
+        assert(flags[0].flags == flags[1].flags);
+        me_kernel_free(k);
+    }
+}
+
 static void check_phase_d_loops(void) {
     bool expect_jit = false;
 #if (defined(__aarch64__) && !defined(_WIN32)) || defined(__x86_64__) || defined(_M_X64)
@@ -1570,9 +1619,13 @@ int main(void) {
     check_integer_ops();
     check_multithreaded();
     check_cc_loop_and_dead_fp_flags();
+    check_f64_sweep("uniform_trip_count",
+                    "def k(x):\n    s = x\n    for i in range(3):\n        s = 1.0 / s + 0.125\n    return s\n",
+                    1, x_only, 0, NULL, NULL, 0, 17);
     check_phase_a_coverage();
     check_phase_b_math_fuse();
     check_phase_d_loops();
+    check_strict_inactive_lanes();
     check_phase_e_reductions();
     printf("test_dsl_menudet_neon: ALL PASSED\n");
     return 0;

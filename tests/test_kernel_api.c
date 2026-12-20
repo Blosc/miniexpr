@@ -815,9 +815,10 @@ static void execution_options(bool require_jit, bool tcc) {
     options.execution = ME_EXEC_REQUIRE_JIT;
     sig.captures = NULL;
     sig.ncaptures = 0;
+    /* A direct extrema input also exercises the generated pointer bridge. */
     snprintf(source, sizeof(source), "# me:compiler=%s\ndef k(x):\n"
         "    if block_sum(x) > 0:\n"
-        "        return block_sum(x)\n"
+        "        return block_max(x)\n"
         "    return block_sum(x)\n", tcc ? "tcc" : "cc");
     options.execution = require_jit ? ME_EXEC_REQUIRE_JIT : ME_EXEC_PREFER_JIT;
 #ifdef __EMSCRIPTEN__
