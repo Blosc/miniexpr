@@ -17,14 +17,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <intrin.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
-#if defined(__GNUC__) || defined(__clang__)
-#include <cpuid.h>
 #endif
-#endif
+#include "dsl_menudet_x86.h"
 
 #define A512_MAX_BYTES 16384
 #define A512_MAX_ARRAY_INPUTS 8
@@ -49,38 +46,6 @@ static const uint8_t A512_ZMM_POOL[A512_POOL_SIZE] = {
 static const uint8_t A512_IN_GPREGS[A512_MAX_ARRAY_INPUTS] = {
     8, 9, 10, 3, 12, 13, 14, 15 /* r8, r9, r10, rbx, r12, r13, r14, r15 */
 };
-
-static bool cpu_has_avx512(void) {
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
-#if defined(_MSC_VER)
-    int info[4] = {0};
-    __cpuid(info, 0);
-    if (info[0] < 7) { cached = 0; return false; }
-    __cpuid(info, 1);
-    if (((info[2] >> 27) & 3) != 3) { cached = 0; return false; } /* OSXSAVE + AVX */
-    unsigned long long xcr0 = _xgetbv(0);
-    if ((xcr0 & 0xE6ULL) != 0xE6ULL) { cached = 0; return false; } /* XMM+YMM+opmask+ZMM_Hi256+Hi16_ZMM */
-    __cpuidex(info, 7, 0);
-    unsigned int need = (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31); /* F|DQ|BW|VL */
-    cached = (((unsigned int)info[1] & need) == need) ? 1 : 0;
-    return cached != 0;
-#elif defined(__GNUC__) || defined(__clang__)
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) { cached = 0; return false; }
-    if (((ecx >> 27) & 3U) != 3U) { cached = 0; return false; }
-    unsigned int lo = 0, hi = 0;
-    __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-    if ((lo & 0xE6U) != 0xE6U) { cached = 0; return false; }
-    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) { cached = 0; return false; }
-    unsigned int need = (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31); /* F|DQ|BW|VL */
-    cached = ((ebx & need) == need) ? 1 : 0;
-    return cached != 0;
-#else
-    cached = 0;
-    return false;
-#endif
-}
 
 typedef struct {
     uint8_t buf[A512_MAX_BYTES];
@@ -927,7 +892,7 @@ static void *a512_alloc_exec(const uint8_t *code, size_t code_bytes, size_t *out
 
 bool dsl_menudet_try_emit_avx512(me_dsl_compiled_program *p, const pj_arith_dag *dag) {
     if (!p || !dag || !dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX512_FUSED")) return false;
-    if (!cpu_has_avx512()) return false;
+    if (!(me_x86_simd() & ME_X86_AVX512)) return false;
     if (p->compiler != ME_DSL_COMPILER_LIBTCC || p->fp_mode != ME_DSL_FP_STRICT) return false;
     if (p->output_is_scalar || p->uses_ndim || p->uses_flat_idx || p->uses_i_mask || p->uses_n_mask) return false;
     if (dag->count <= 0 || dag->root < 0 || dag->root >= dag->count) return false;
@@ -1045,13 +1010,12 @@ bool dsl_menudet_try_emit_avx512(me_dsl_compiled_program *p, const pj_arith_dag 
     }
 
     int next_p = 0;
-    a512_cregs cr = {
-        need_sign ? A512_ZMM_POOL[next_p++] : -1,
-        need_abs ? A512_ZMM_POOL[next_p++] : -1,
-        need_zero ? A512_ZMM_POOL[next_p++] : -1,
-        need_allones ? A512_ZMM_POOL[next_p++] : -1,
-        is_compare ? A512_ZMM_POOL[next_p++] : -1
-    };
+    a512_cregs cr;
+    cr.sign_reg = need_sign ? A512_ZMM_POOL[next_p++] : -1;
+    cr.abs_reg = need_abs ? A512_ZMM_POOL[next_p++] : -1;
+    cr.zero_reg = need_zero ? A512_ZMM_POOL[next_p++] : -1;
+    cr.allones_reg = need_allones ? A512_ZMM_POOL[next_p++] : -1;
+    cr.ones_byte_reg = is_compare ? A512_ZMM_POOL[next_p++] : -1;
     uint8_t uni_reg[ME_PJ_ARITH_MAX_NODES] = {0};
     int n_uni = 0;
     for (int i = 0; i < dag->count; i++) {
@@ -1461,7 +1425,7 @@ static bool zloop_emit_vec_chunk(z64_buf *b, a512_loop_state *st, bool need_out_
 bool dsl_menudet_try_emit_loop_avx512(me_dsl_compiled_program *p, const pj_loop_plan *plan) {
     if (!p || !plan || !dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX512_FUSED") ||
         !dsl_menudet_simd_env_enabled("ME_DSL_JIT_LOOP_FUSED")) return false;
-    if (!cpu_has_avx512()) return false;
+    if (!(me_x86_simd() & ME_X86_AVX512)) return false;
     if (plan->dtype != ME_FLOAT32 && plan->dtype != ME_FLOAT64) return false;
 
     bool need_sign = false, need_abs = false;

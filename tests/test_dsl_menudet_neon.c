@@ -23,6 +23,22 @@
 #include "miniexpr_kernel.h"
 #include "miniexpr_kernel_internal.h"
 #include "dsl_jit_runtime_internal.h"
+#include "dsl_menudet_simd.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include "dsl_menudet_x86.h"
+#endif
+
+static bool expect_simd(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    int features = me_x86_simd();
+    return ((features & ME_X86_AVX2) && dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX2_FUSED")) ||
+           ((features & ME_X86_AVX512) && dsl_menudet_simd_env_enabled("ME_DSL_JIT_AVX512_FUSED"));
+#elif defined(__aarch64__) && !defined(_WIN32)
+    return dsl_menudet_simd_env_enabled("ME_DSL_JIT_NEON_FUSED");
+#else
+    return false;
+#endif
+}
 
 static void check_f32(const char *name, const char *src,
                       int ninputs, const char *const *in_names,
@@ -57,14 +73,9 @@ static void check_f32(const char *name, const char *src,
         fprintf(stderr, "FAIL prepare %s: %d %s\n", name, st, err.message);
         exit(1);
     }
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-    if (expect_neon && !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-        !getenv("ME_DSL_JIT_AVX2_FUSED")) {
+    if (expect_neon && expect_simd()) {
         assert(k->program->jit_simd_fn != NULL);
     }
-#else
-    (void)expect_neon;
-#endif
 
     size_t alloc = n + 8;
     float *bufs[10];
@@ -170,10 +181,7 @@ static void check_f64_ops_and_exceptions(void) {
     me_kernel *k = NULL;
     me_error err = {0};
     assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-    if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-        !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+    if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
 
     double a[19], b[19], out_jit[21], out_ref[21];
     uint32_t snan32 = 0; (void)snan32;
@@ -302,10 +310,7 @@ static void check_f64_sweep(const char *name, const char *src,
     opts.fp_mode = ME_FP_STRICT; opts.inherit_environment = false;
     me_kernel *k = NULL; me_error err = {0};
     assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-    if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-        !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+    if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
     size_t alloc = n + 4;
     double *bufs[10];
     for (int v = 0; v < ninputs; v++) {
@@ -534,10 +539,7 @@ static void check_uniform_conversion(void) {
         sig.output_dtype = dt; sig.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         const size_t n = 35;
         uint8_t x[35 * 8], oj[35 * 8], orf[35 * 8];
         for (size_t i = 0; i < n; i++) {
@@ -609,10 +611,7 @@ static void check_float_compares(void) {
             sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = ME_BOOL; sig.cardinality = ME_ELEMENTWISE;
             me_kernel *k = NULL; me_error err = {0};
             assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-            if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-                !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+            if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
             for (int mm = 0; mm < 3; mm++) {
                 uint8_t oj[45], orf[45];
                 memset(oj, 0xCC, sizeof(oj)); memset(orf, 0xCC, sizeof(orf));
@@ -672,10 +671,7 @@ static void check_integer_ops(void) {
         sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = dt; sig.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         size_t es = (dt == ME_INT8 || dt == ME_UINT8) ? 1 :
                     (dt == ME_INT16 || dt == ME_UINT16) ? 2 :
                     (dt == ME_INT32 || dt == ME_UINT32) ? 4 : 8;
@@ -834,10 +830,7 @@ static void check_phase_a_coverage(void) {
         sig.inputs = &in; sig.ninputs = 1; sig.output_dtype = ME_FLOAT32; sig.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", fp_unary_src[ci], &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         me_fp_status fp_j = {0}, fp_r = {0};
         me_run_options rj = ME_RUN_OPTIONS_INITIALIZER; rj.fp_status = &fp_j;
         me_run_options rr = ME_RUN_OPTIONS_INITIALIZER; rr.execution = ME_RUN_INTERPRET; rr.fp_status = &fp_r;
@@ -873,10 +866,7 @@ static void check_phase_a_coverage(void) {
         sig.inputs = &in; sig.ninputs = 1; sig.output_dtype = ME_FLOAT64; sig.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", "def k(x):\n    return sqrt(fabs(x))\n", &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         me_buffer bin = {dx, sizeof(dx)};
         assert(me_eval_block(k, &bin, 1, (me_mut_buffer){dr, sizeof(dr)}, &blk, &r_ref, &err) == ME_SUCCESS);
         assert(me_eval_block(k, &bin, 1, (me_mut_buffer){do_, sizeof(do_)}, &blk, NULL, &err) == ME_SUCCESS);
@@ -899,10 +889,7 @@ static void check_phase_a_coverage(void) {
         sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = ME_FLOAT32; sig.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", where_src[ci], &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         me_buffer bin[2] = {{fx, sizeof(fx)}, {fy, sizeof(fy)}};
         me_fp_status fp_j = {0}, fp_r = {0};
         me_run_options rj = ME_RUN_OPTIONS_INITIALIZER; rj.fp_status = &fp_j;
@@ -934,10 +921,7 @@ static void check_phase_a_coverage(void) {
         assert(me_prepare_menudet("0.2",
             "def k(x, lo, hi):\n    t = where(x > hi, hi, x)\n    return where(t < lo, lo, t)\n",
             &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         me_buffer bin = {fx, sizeof(fx)};
         assert(me_eval_block(k, &bin, 1, (me_mut_buffer){fr, sizeof(fr)}, &blk, &r_ref, &err) == ME_SUCCESS);
         assert(me_eval_block(k, &bin, 1, (me_mut_buffer){fo, sizeof(fo)}, &blk, NULL, &err) == ME_SUCCESS);
@@ -995,10 +979,7 @@ static void check_phase_a_coverage(void) {
             sig.inputs = ins; sig.ninputs = 2; sig.output_dtype = ME_BOOL; sig.cardinality = ME_ELEMENTWISE;
             me_kernel *k = NULL; me_error err = {0};
             assert(me_prepare_menudet("0.2", src, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-            if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-                !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+            if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
             assert(me_eval_block(k, bin, 2, (me_mut_buffer){br, n}, &blk, &r_ref, &err) == ME_SUCCESS);
             assert(me_eval_block(k, bin, 2, (me_mut_buffer){bo, n}, &blk, NULL, &err) == ME_SUCCESS);
             assert(memcmp(bo, br, n) == 0);
@@ -1057,10 +1038,7 @@ static void check_phase_a_coverage(void) {
         sig.inputs = &in; sig.ninputs = 1; sig.output_dtype = convs[ci].dst; sig.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", convs[ci].expr, &sig, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (!getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_NEON_FUSED") &&
-            !getenv("ME_DSL_JIT_AVX2_FUSED")) assert(k->program->jit_simd_fn != NULL);
-#endif
+        if (expect_simd()) assert(k->program->jit_simd_fn != NULL);
         me_buffer bin = {in_b, n * ses};
         assert(me_eval_block(k, &bin, 1, (me_mut_buffer){ref_b, n * des}, &blk, &r_ref, &err) == ME_SUCCESS);
         assert(me_eval_block(k, &bin, 1, (me_mut_buffer){out_b, n * des}, &blk, NULL, &err) == ME_SUCCESS);
@@ -1123,13 +1101,10 @@ static void check_phase_b_math_fuse(void) {
         s32.output_dtype = ME_FLOAT32; s32.cardinality = ME_ELEMENTWISE;
         me_kernel *k = NULL; me_error err = {0};
         assert(me_prepare_menudet("0.2", f32_exprs[ei], &s32, &opts, &k, &err) == ME_SUCCESS && k);
-#if (defined(__aarch64__) || defined(__x86_64__)) && !defined(__EMSCRIPTEN__)
-        if (k->program->math_dispatch.accelerated &&
-            !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_MATH_FUSED") &&
-            !getenv("ME_DSL_JIT_NEON_FUSED") && !getenv("ME_DSL_JIT_AVX2_FUSED")) {
+        if (k->program->math_dispatch.accelerated && expect_simd() &&
+            dsl_menudet_simd_env_enabled("ME_DSL_JIT_MATH_FUSED")) {
             assert(k->program->jit_fused_plan != NULL);
         }
-#endif
         for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); li++) {
             size_t n = lengths[li];
             me_buffer bin = {fx, n * 4};
@@ -1245,13 +1220,7 @@ static void check_strict_inactive_lanes(void) {
 }
 
 static void check_phase_d_loops(void) {
-    bool expect_jit = false;
-#if (defined(__aarch64__) && !defined(_WIN32)) || defined(__x86_64__) || defined(_M_X64)
-#if !defined(__EMSCRIPTEN__)
-    expect_jit = !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_LOOP_FUSED") &&
-                 !getenv("ME_DSL_JIT_NEON_FUSED") && !getenv("ME_DSL_JIT_AVX2_FUSED");
-#endif
-#endif
+    bool expect_jit = expect_simd() && dsl_menudet_simd_env_enabled("ME_DSL_JIT_LOOP_FUSED");
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
     opts.execution = ME_EXEC_REQUIRE_JIT;
     opts.jit_compiler = ME_COMPILER_TCC;
@@ -1410,13 +1379,7 @@ static void check_phase_d_loops(void) {
 }
 
 static void check_phase_e_reductions(void) {
-    bool expect_jit = false;
-#if (defined(__aarch64__) && !defined(_WIN32)) || defined(__x86_64__) || defined(_M_X64)
-#if !defined(__EMSCRIPTEN__)
-    expect_jit = !getenv("ME_DSL_JIT_SIMD_FUSED") && !getenv("ME_DSL_JIT_REDUCE_FUSED") &&
-                 !getenv("ME_DSL_JIT_NEON_FUSED") && !getenv("ME_DSL_JIT_AVX2_FUSED");
-#endif
-#endif
+    bool expect_jit = expect_simd() && dsl_menudet_simd_env_enabled("ME_DSL_JIT_REDUCE_FUSED");
     me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
     opts.execution = ME_EXEC_REQUIRE_JIT;
     opts.jit_compiler = ME_COMPILER_TCC;
@@ -1469,7 +1432,10 @@ static void check_phase_e_reductions(void) {
                     ci, cases[ci].src, (int)ps, err.message);
             abort();
         }
-        if (expect_jit) assert(k->program->jit_fused_plan != NULL);
+        if (expect_jit) {
+            assert(k->program->jit_fused_plan != NULL);
+            assert(k->program->jit_kernel_fn == NULL && me_kernel_has_jit(k));
+        }
         size_t oes = (cases[ci].out_dt == ME_BOOL) ? 1 : (cases[ci].out_dt == ME_FLOAT32) ? 4 : 8;
         size_t ies = (cases[ci].in_dt == ME_FLOAT64) ? 8 : 4;
         for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {

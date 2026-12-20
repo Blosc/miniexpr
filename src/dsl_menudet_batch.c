@@ -22,9 +22,7 @@
 #include <immintrin.h>
 #define ME_BATCH_HAVE_AVX2_DISPATCH 1
 #define ME_BATCH_AVX2_TARGET __attribute__((target("avx2")))
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
+#include "dsl_menudet_x86.h"
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define ME_BATCH_ARM64 1
@@ -431,54 +429,6 @@ static ME_BATCH_NOINLINE void dsl_menudet_batch_ramp_u8(
 }
 
 #if defined(ME_BATCH_HAVE_AVX2_DISPATCH)
-static int me_batch_cpu_supports_avx2(void) {
-    static int cached = -1;
-    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (val >= 0) {
-        return val;
-    }
-    int supported = 0;
-#if defined(_MSC_VER)
-    int info[4] = {0, 0, 0, 0};
-    __cpuidex(info, 0, 0);
-    if (info[0] >= 7) {
-        __cpuidex(info, 1, 0);
-        int osxsave = (info[2] & (1 << 27)) != 0;
-        int avx = (info[2] & (1 << 28)) != 0;
-        if (osxsave && avx && ((_xgetbv(0) & 0x6) == 0x6)) {
-            __cpuidex(info, 7, 0);
-            supported = (info[1] & (1 << 5)) != 0;
-        }
-    }
-#else
-    unsigned int a = 0, b = 0, c = 0, d = 0;
-    __asm__ __volatile__("cpuid"
-                         : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-                         : "a"(0), "c"(0));
-    if (a >= 7) {
-        __asm__ __volatile__("cpuid"
-                             : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-                             : "a"(1), "c"(0));
-        int osxsave = (c & (1u << 27)) != 0;
-        int avx = (c & (1u << 28)) != 0;
-        if (osxsave && avx) {
-            unsigned int xcr0_lo = 0, xcr0_hi = 0;
-            __asm__ __volatile__("xgetbv"
-                                 : "=a"(xcr0_lo), "=d"(xcr0_hi)
-                                 : "c"(0));
-            if ((xcr0_lo & 0x6u) == 0x6u) {
-                __asm__ __volatile__("cpuid"
-                                     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-                                     : "a"(7), "c"(0));
-                supported = (b & (1u << 5)) != 0;
-            }
-        }
-    }
-#endif
-    __atomic_store_n(&cached, supported, __ATOMIC_RELAXED);
-    return supported;
-}
-
 static ME_BATCH_NOINLINE ME_BATCH_AVX2_TARGET void dsl_menudet_batch_ramp_i64_avx2(
         int64_t base, int64_t start, int64_t step, int64_t *restrict out, int count) {
     uint64_t ustart = (uint64_t)start, ustep = (uint64_t)step;
@@ -911,7 +861,7 @@ static const me_pj_arith_table s_arith_table_avx2 = {
 
 const me_pj_arith_table *dsl_menudet_batch_arith_table(void) {
 #if defined(ME_BATCH_HAVE_AVX2_DISPATCH)
-    if (me_batch_cpu_supports_avx2()) {
+    if (me_x86_simd() & ME_X86_AVX2) {
         return &s_arith_table_avx2;
     }
 #endif
@@ -942,7 +892,7 @@ static const me_ramp_table s_ramp_table_avx2 = {
 
 const me_ramp_table *dsl_menudet_batch_ramp_table(void) {
 #if defined(ME_BATCH_HAVE_AVX2_DISPATCH)
-    if (me_batch_cpu_supports_avx2()) {
+    if (me_x86_simd() & ME_X86_AVX2) {
         return &s_ramp_table_avx2;
     }
 #endif

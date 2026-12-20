@@ -470,7 +470,7 @@ static me_status kernel_prepare(const char *version, const char *source,
             }
             if (any) dsl_menudet_prepare_jit_constants_source(kernel->program, values, known);
         }
-        if (!kernel->program->jit_kernel_fn && !dsl_menudet_try_prepare_simd(kernel->program)) {
+        if (!dsl_program_has_jit(kernel->program) && !dsl_menudet_try_prepare_simd(kernel->program)) {
             dsl_try_prepare_jit_runtime(kernel->program);
         }
         if (!dsl_menudet_fp_end(&saved)) {
@@ -478,7 +478,7 @@ static me_status kernel_prepare(const char *version, const char *source,
         }
     }
     if (status == ME_SUCCESS && !formula && execution == ME_EXEC_REQUIRE_JIT &&
-        !kernel->program->jit_kernel_fn) {
+        !dsl_program_has_jit(kernel->program)) {
         status = kernel_error(error, ME_ERR_UNSUPPORTED, "JIT is required but unavailable for this kernel");
     }
 cleanup:
@@ -529,7 +529,7 @@ me_status me_describe_input_count(const me_kernel *kernel, size_t *count) {
 }
 
 bool me_kernel_has_jit(const me_kernel *kernel) {
-    return kernel && kernel->program && kernel->program->jit_kernel_fn != NULL;
+    return kernel && dsl_program_has_jit(kernel->program);
 }
 
 static bool kernel_real_dtype(me_dtype dtype) {

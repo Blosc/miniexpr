@@ -1619,7 +1619,7 @@ static int dsl_eval_program_impl(const me_dsl_compiled_program *program,
         }
     }
     if (program->semantic_profile == ME_DSL_PROFILE_MENUDET_0_1 &&
-        program->jit_kernel_fn && !empty_scalar_flow && !me_eval_jit_disabled(params)) {
+        dsl_program_has_jit(program) && !empty_scalar_flow && !me_eval_jit_disabled(params)) {
         /* Scalar storage needs one slot even for an empty group, but a compiled
          * reduction must traverse the original group, not that synthetic slot. */
         int jit_nitems = program->output_is_scalar ? group_nitems : nitems;
@@ -2530,7 +2530,7 @@ static int dsl_eval_program_menudet_body(const me_dsl_compiled_program *program,
     /* When the JIT kernel will run, it recomputes and validates the logical
      * coordinates in-kernel; building interpreter index buffers here would be
      * pure overhead (and duplicate the same range validation). */
-    bool jit_direct = program->jit_kernel_fn != NULL && !descriptor->force_interpreter;
+    bool jit_direct = dsl_program_has_jit(program) && !descriptor->force_interpreter;
     if (!jit_direct && !descriptor->valid_mask && program->menudet_direct_ramp && ndim >= 1) {
         if (descriptor->actual_backend) {
             *descriptor->actual_backend = ME_BACKEND_INTERPRETER;

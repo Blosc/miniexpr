@@ -2931,7 +2931,7 @@ bool me_expr_has_jit_kernel(const me_expr *expr) {
         return false;
     }
     const me_dsl_compiled_program *program = (const me_dsl_compiled_program *)expr->dsl_program;
-    return program->jit_kernel_fn != NULL;
+    return dsl_program_has_jit(program);
 }
 
 void me_register_wasm_jit_helpers(me_wasm_jit_instantiate_helper instantiate_helper,

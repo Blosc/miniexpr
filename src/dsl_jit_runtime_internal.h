@@ -340,6 +340,11 @@ static inline const char *dsl_compiler_name(me_dsl_compiler compiler) {
     }
 }
 
+/* A fused plan has per-stage code, with no single kernel entry point. */
+static inline bool dsl_program_has_jit(const me_dsl_compiled_program *program) {
+    return program && (program->jit_kernel_fn || program->jit_fused_plan);
+}
+
 static inline bool dsl_wasm_jit_emit_warnings(const me_dsl_compiled_program *program) {
     if (dsl_trace_enabled()) {
         return true;

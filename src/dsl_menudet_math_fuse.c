@@ -479,8 +479,6 @@ bool dsl_menudet_try_prepare_math_fuse(me_dsl_compiled_program *p) {
     }
 
     p->jit_fused_plan = plan;
-    /* Mark jit_kernel_fn non-NULL so dispatch treats program as JIT-prepared. */
-    p->jit_kernel_fn = (me_dsl_jit_kernel_fn)(uintptr_t)1;
     dsl_tracef("menudet jit math fused: dtype=%s stages=%d tiles=%d tile_n=%d",
                plan->dtype == ME_FLOAT32 ? "float" : "double",
                plan->n_stages, plan->n_tiles, plan->tile_n);
@@ -570,7 +568,6 @@ bool dsl_menudet_try_prepare_reduce_fuse(me_dsl_compiled_program *p) {
     st->dst_tile = 0;
 
     p->jit_fused_plan = plan;
-    p->jit_kernel_fn = (me_dsl_jit_kernel_fn)(uintptr_t)1;
     dsl_tracef("menudet jit reduce fused: kind=%d arg_dtype=%d tile_n=%d nodes=%d",
                (int)rkind, (int)arg->dtype, plan->tile_n, dag.count);
     return true;
