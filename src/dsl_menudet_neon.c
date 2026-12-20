@@ -190,10 +190,6 @@ static inline uint32_t enc_fp_scalar_bin(int op, int vd, int vn, int vm, int is_
     }
     return base | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
 }
-static inline uint32_t enc_fcsel_scalar(int vd, int vn, int vm, int cond, int is_f64) {
-    return 0x1E200C00U | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) |
-           ((uint32_t)cond << 12) | ((uint32_t)vn << 5) | (uint32_t)vd;
-}
 static inline uint32_t enc_fp_vec_unary(int op, int vd, int vn, int is_f64) {
     uint32_t base;
     switch (op) {
@@ -275,6 +271,9 @@ static inline uint32_t enc_fcmp_scalar(int vn, int vm, int is_f64) {
 }
 static inline uint32_t enc_cset_w(int wd, int cond) {
     return 0x1A9F07E0U | (((uint32_t)(cond ^ 1)) << 12) | (uint32_t)wd;
+}
+static inline uint32_t enc_csetm_x(int xd, int cond) {
+    return 0xDA9F03E0U | ((uint32_t)(cond ^ 1) << 12) | (uint32_t)xd;
 }
 static inline uint32_t enc_fcmeq_vec(int vd, int vn, int vm, int is_f64) {
     return 0x4E20E400U | ((uint32_t)is_f64 << 22) | ((uint32_t)vm << 16) | ((uint32_t)vn << 5) | (uint32_t)vd;
@@ -712,30 +711,20 @@ static bool emit_scalar_body(a64_buf *b, const pj_arith_dag *dag, bool is_float,
             else if (n->op >= 7) emit(b, enc_int_vec_shift(n->op, vd, vreg_of[n->left], sz, (int)n->lit_bits, is_unsigned));
             else emit(b, enc_int_vec_bin(n->op, vd, vreg_of[n->left], vreg_of[n->right], sz));
         } else if (n->kind == PJ_ARITH_NODE_COMPARE) {
-            if (!is_float) {
-                emit_vec_cmp_op(b, n, vd, vreg_of[n->left], vreg_of[n->right], false, sz, is_unsigned);
+            me_cmp_kind ck = (me_cmp_kind)n->op;
+            if (is_float && ck != ME_CMP_EQ && ck != ME_CMP_NE) {
+                /* Save the mask before SELECT's arms can reuse the comparison registers. */
+                int cond = cmp_kind_to_a64_cond(ck);
+                if (cond < 0) return false;
+                emit(b, enc_fcmp_scalar(vreg_of[n->left], vreg_of[n->right], is_f64));
+                emit(b, enc_csetm_x(5, cond));
+                emit(b, enc_fmov_d_x(vd, 5));
             } else {
-                /* Only used when consumed by SELECT; handled directly inside SELECT if ordered. */
-                me_cmp_kind ck = (me_cmp_kind)n->op;
-                if (ck == ME_CMP_EQ || ck == ME_CMP_NE) {
-                    emit_vec_cmp_op(b, n, vd, vreg_of[n->left], vreg_of[n->right], true, sz, false);
-                } else {
-                    /* Defer to fcmp+fcsel in SELECT; emit placeholder free */
-                    vreg_free(&free_mask, slot);
-                    slot_of[i] = -1;
-                }
+                emit_vec_cmp_op(b, n, vd, vreg_of[n->left], vreg_of[n->right], is_float, sz, is_unsigned);
             }
         } else if (n->kind == PJ_ARITH_NODE_SELECT) {
-            const pj_arith_node *cn = &dag->nodes[n->cond];
-            if (is_float && ((me_cmp_kind)cn->op != ME_CMP_EQ && (me_cmp_kind)cn->op != ME_CMP_NE)) {
-                int cond = cmp_kind_to_a64_cond(cn->op);
-                if (cond < 0) return false;
-                emit(b, enc_fcmp_scalar(vreg_of[cn->left], vreg_of[cn->right], is_f64));
-                emit(b, enc_fcsel_scalar(vd, vreg_of[n->left], vreg_of[n->right], cond, is_f64));
-            } else {
-                emit(b, enc_mov_vec(vd, vreg_of[n->cond]));
-                emit(b, enc_bsl_vec(vd, vreg_of[n->left], vreg_of[n->right]));
-            }
+            emit(b, enc_mov_vec(vd, vreg_of[n->cond]));
+            emit(b, enc_bsl_vec(vd, vreg_of[n->left], vreg_of[n->right]));
         } else {
             return false;
         }

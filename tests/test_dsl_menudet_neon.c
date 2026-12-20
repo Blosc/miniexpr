@@ -1565,6 +1565,8 @@ int main(void) {
                       1, x_only, 8, h7_c, h7_v, m, true, n);
             check_f32("tree5", "def k(a, b, c, d, e):\n    return (a*b+c)*(d+e)\n",
                       5, t5_in, 0, NULL, NULL, m, true, n);
+            check_f32("where32", "def k(a, b, c, d):\n    return where(a < b, c, d)\n",
+                      4, t5_in, 0, NULL, NULL, m, true, n);
             check_f32("deep_tree",
                       "def k(a, b, c, d, e, f, g, h):\n"
                       "    return ((a+b)*(c+d)+(e+f)*(g+h))*((a-c)*(b-d)+(e-g)*(f-h))\n",
@@ -1597,6 +1599,8 @@ int main(void) {
                             1, x_only, 4, h3_c, h3_d, m, n);
             check_f64_sweep("tree5_64", "def k(a, b, c, d, e):\n    return (a*b+c)*(d+e)\n",
                             5, t5_in, 0, NULL, NULL, m, n);
+            check_f64_sweep("where64", "def k(a, b, c, d):\n    return where(a >= b, c, d)\n",
+                            4, t5_in, 0, NULL, NULL, m, n);
             check_f64_sweep("deep_tree64",
                             "def k(a, b, c, d, e, f, g, h):\n"
                             "    return ((a+b)*(c+d)+(e+f)*(g+h))*((a-c)*(b-d)+(e-g)*(f-h))\n",
