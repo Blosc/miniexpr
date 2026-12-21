@@ -2,7 +2,7 @@
 
 `miniexpr_kernel.h`, `miniexpr_grid.h`, `miniexpr_reduce.h` and
 `miniexpr_types.h` define the 1.0 embedding contract. `ME_KERNEL_API_VERSION`
-is 1. The library remains in alpha. The classic expression API and full DSL
+is 1. The library is in beta. The classic expression API and full DSL
 have been removed. See the [migration table](c-api-1.md) for the remaining
 `miniexpr.h` compatibility declarations.
 
