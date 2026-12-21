@@ -21,11 +21,11 @@
 #include <string.h>
 
 #include "miniexpr_kernel.h"
-#include "miniexpr_kernel_internal.h"
-#include "dsl_jit_runtime_internal.h"
-#include "dsl_menudet_simd.h"
+#include "core/kernel_internal.h"
+#include "jit/runtime.h"
+#include "simd_jit/simd_jit.h"
 #if defined(__x86_64__) || defined(_M_X64)
-#include "dsl_menudet_x86.h"
+#include "core/x86_features.h"
 #endif
 
 static bool expect_simd(void) {
@@ -773,7 +773,7 @@ static void check_cc_loop_and_dead_fp_flags(void) {
         const void *raw_in[2] = {x_in, NULL};
         memset(out, 0, sizeof(out));
         assert(feclearexcept(FE_ALL_EXCEPT) == 0);
-        assert(k->program->jit_kernel_fn(raw_in, out, 4) == 0);
+        assert(dsl_jit_call(k->program->jit_kernel_fn, raw_in, out, 4) == 0);
         int flags = fetestexcept(expected_flags[ci]);
         assert(flags == expected_flags[ci]);
         assert(memcmp(out, x_in, sizeof(x_in)) == 0);

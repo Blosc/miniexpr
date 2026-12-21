@@ -2,7 +2,7 @@
   Copyright (c) 2026 Blosc Development Team
   License: BSD 3-Clause (see LICENSE.txt)
 **********************************************************************/
-#include "dsl_menudet_types.h"
+#include "dsl/menudet_types.h"
 #include <stdio.h>
 
 /* Rows/columns: bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64.

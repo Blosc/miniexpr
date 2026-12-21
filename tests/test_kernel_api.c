@@ -17,9 +17,10 @@
 #include "miniexpr_kernel.h"
 #include "miniexpr_grid.h"
 #include "miniexpr_reduce.h"
-#include "miniexpr_kernel_internal.h"
-#include "dsl_math_policy.h"
-#include "functions-simd.h"
+#include "core/kernel_internal.h"
+#include "dsl/math_policy.h"
+#include "simd/math_dispatch.h"
+#include "simd_jit/simd_jit.h"
 #ifndef _WIN32
 #ifndef __EMSCRIPTEN__
 #include <pthread.h>
@@ -54,6 +55,19 @@ static me_kernel_info describe(me_kernel *kernel) {
     me_kernel_info info = ME_KERNEL_INFO_INITIALIZER;
     assert(me_describe(kernel, &info) == ME_SUCCESS);
     return info;
+}
+
+static void simd_peak_live(void) {
+    /* (a + b) + c needs two registers, even when both inputs die at each add. */
+    pj_arith_dag dag = {
+        .nodes = {{.kind = PJ_ARITH_NODE_VAR}, {.kind = PJ_ARITH_NODE_VAR},
+                  {.kind = PJ_ARITH_NODE_BINARY, .left = 0, .right = 1},
+                  {.kind = PJ_ARITH_NODE_VAR},
+                  {.kind = PJ_ARITH_NODE_BINARY, .left = 2, .right = 3}},
+        .count = 5, .root = 4
+    };
+    assert(me_simd_peak_live_inplace(&dag, 0, false) == 2);
+    assert(me_simd_peak_live_inplace(&dag, 2, true) == 2);
 }
 
 static void integer_predicate_tiles(void) {
@@ -1412,6 +1426,7 @@ static void public_serial_reducers(void) {
 }
 
 int main(int argc, char **argv) {
+    simd_peak_live();
     integer_predicate_tiles();
     partition_proof();
     loop_partition_proof();

@@ -2,7 +2,7 @@
   Copyright (c) 2026 Blosc Development Team
   License: BSD 3-Clause (see LICENSE.txt)
 **********************************************************************/
-#include "dsl_menudet_types.h"
+#include "dsl/menudet_types.h"
 #include <math.h>
 #include <stdio.h>
 

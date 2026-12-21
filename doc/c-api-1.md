@@ -1,23 +1,34 @@
-# 1.0 C API boundary and export audit
+# 1.0 C API boundary and migration
 
-The stable embedding surface is intentionally smaller than the symbol table.
-All clients rebuild for 0.x to 1.0. The library is still an alpha; these headers
-define the contract to freeze at 1.0, not binary compatibility with alpha pilots.
+The following headers define the 1.0 embedding surface. Rebuild clients when
+moving from 0.x or an earlier alpha.
 
 | Header | Contract |
 | --- | --- |
 | `miniexpr_types.h` | Explicit dtype numbers 0–15, version macros and FP flags. |
 | `miniexpr_kernel.h` | Typed signatures/captures, preparation, describe/eval/free, invocation-local execution policy. |
 | `miniexpr_grid.h` | Storage-neutral geometry, block description, padded evaluation and destruction. |
-| `miniexpr_reduce.h` | Streaming ordered pairwise sums and header-only embedding reduction helpers. |
-| `miniexpr.h` | Compatibility formulas, C callbacks, full-DSL and ND entry points, retained through 1.x. |
-| `miniexpr_artifact.h`, `miniexpr_graph.h` | Separately versioned JSON/array/graph adapters; do not infer their stability from the core ABI version. |
+| `miniexpr_reduce.h` | Streaming pairwise sums, reductions, scans and ordering helpers. |
+| `miniexpr.h` | Menudet validation, JIT option types, WebAssembly helper registration and version information. |
 
-The core's external functions are `me_prepare_formula`, `me_prepare_menudet`,
-`me_describe`, `me_eval_block`, `me_kernel_free`, `me_grid_create`,
-`me_grid_describe_block`, `me_grid_eval_block`, `me_grid_free`,
-`me_pairwise_sum_init`, `me_pairwise_sum_update`, `me_pairwise_sum_append`,
-`me_pairwise_sum_leaves`, and `me_pairwise_sum_finish`.
+## Migrating from the classic API
+
+| Removed interface | Current approach |
+| --- | --- |
+| `me_compile` for expressions | Supply typed inputs in `me_signature` and call `me_prepare_formula`. |
+| Full DSL and `me_compile_nd_jit*` | Port the function to Menudet and pass its language version and `me_prepare_options` to `me_prepare_menudet`. |
+| `me_eval` | Pass sized buffers and a `me_block` to `me_eval_block`. |
+| `me_compile_nd`, `me_eval_nd`, `me_nd_valid_nitems` | Create a separate `me_grid`. Use `me_grid_eval_block` and `me_grid_describe_block`. |
+| `me_eval_varlen`, `me_varlen_data_bound` | Use fixed-width strings or bytes and pack variable-length output in the host. |
+| `me_get_last_error_message` | Pass a caller-owned `me_error` to preparation and evaluation. |
+| `me_free` | Release the handle with `me_kernel_free`. |
+
+Review source semantics during migration. The old callback and closure mechanism
+has no equivalent in Menudet. Use Menudet block reductions or the reduction
+helpers for explicit groups. Formula preparation rejects reductions and
+coordinate context. See the [kernel and grid guide](core-api.md) for details.
+
+## ABI and visibility
 
 `me_status` numbers are fixed at 0 and -1 through -6. Buffer views passed by
 value have fixed pointer/size layouts. Extensible descriptors cross the ABI by
@@ -27,39 +38,11 @@ Current and frozen-caller tests cover these rules on native and WASM32 builds.
 Invocation-local interpreter selection and its explicit reserved tail are part
 of the v1 `me_run_options` prefix.
 
-## Compatibility is deliberate, not dead code
-
-The unused checked-arithmetic profile and its convenience typing entry point
-have been removed. Its control-flow, masking, initialization, diagnostic and
-threading tests now use public Menudet semantics. Independent modular-overflow,
-Boolean-promotion and rounding expectations replace historical checked results.
-Bounds checks, weak-scalar/range conversions and ordered-reduction overflow
-errors remain part of the public language; they are not obsolete profiles.
-
-Full-DSL compilation still has compatibility consumers, including generated
-source and classic reduction callers. Deleting that engine would change their
-language and error behavior. It is therefore isolated behind `miniexpr.h`,
-not silently relabelled Menudet. New formula/grid headers do not include that
-callback-bearing header. Shared grid geometry and typed preparation are used by
-the migrated constructor, recipe, discovery and ordinary formula paths.
-
-Formula reductions remain explicitly unsupported by the new API. This release
-does not choose their grouping or numerical semantics through a migration shim.
-
-## Why exported private symbols remain
-
-The JSON/array/graph adapter is a separate library and calls compiler/evaluator
-internals in the core. Generated JIT bridges also use private helper addresses.
-Hiding all `dsl_*`, `private_*` or SIMD symbols would break that arrangement;
-their current visibility is not an ABI promise to embedding clients.
-Windows `WINDOWS_EXPORT_ALL_SYMBOLS` is retained for those cross-library users.
-
-Builtin dispatch also still uses function-pointer identities. Consequently
-ClangCL Release builds retain `/OPT:NOICF`; removing it without replacing those
-identities can merge distinct operations. Windows x64/ARM64 CI qualifies the
-actual configuration. Symbol hiding or dropping the ICF guard is **not** a
-safe cleanup-only change. A future private operation-ID refactor can tighten
-exports without changing the supported embedding surface.
+The installed headers mark public functions with `ME_EXPORT`. ELF and macOS
+builds hide compiler, evaluator and SIMD internals. Internal tests link a static
+archive, including a private one in shared-only test builds. Windows retains
+`WINDOWS_EXPORT_ALL_SYMBOLS` and `/OPT:NOICF` because builtin dispatch uses
+function addresses to distinguish operations.
 
 Source-language versions (0.1/0.2), JSON artifact format 0.1, b2o record versions,
 and `ME_KERNEL_API_VERSION` are independent. Standard Blosc2 builds retain the

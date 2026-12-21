@@ -161,6 +161,7 @@ int main(void) {
         check(admitted[i], x, 1, ME_FLOAT64, ME_MENUDET_SUCCESS);
     }
     const char *unsupported[] = {
+        "# me:nonexistent_pragma=1\ndef k(x):\n    return x\n",
         "def k(x):\n    while x:\n        print(x)\n    return x\n",
         "def k(x):\n    return _i0 + x\n",
         "def k(x):\n    return _flat_idx + x\n",

@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "miniexpr.h"
 #include "miniexpr_kernel.h"
 
 #define MAX_ITEMS 4096
@@ -128,9 +127,8 @@ static void print_value(me_dtype dtype, const void *buffer, int index) {
 }
 
 int main(int argc, char **argv) {
-    int result = 1, count = 0, nvars = 0, error = 0;
+    int result = 1, count = 0, nvars = 0;
     FILE *file = NULL;
-    me_expr *expr = NULL;
     me_kernel *kernel = NULL;
     char *source = NULL;
     unsigned char *data = NULL;
@@ -138,21 +136,21 @@ int main(int argc, char **argv) {
     char outcome[16], input_type[16], output_type[16];
     me_dtype input_dtype = ME_AUTO, output_dtype = ME_AUTO;
     char names[MAX_INPUTS][128];
-    me_variable variables[MAX_INPUTS] = {0};
     me_input_spec specs[MAX_INPUTS] = {0};
     me_buffer buffers[MAX_INPUTS] = {0};
-    const void *inputs[MAX_INPUTS] = {0};
-    me_jit_mode mode = ME_JIT_DEFAULT;
+    me_prepare_options options = ME_PREPARE_OPTIONS_INITIALIZER;
 
-    if (argc != 4 && (argc != 5 || strcmp(argv[4], "native"))) {
-        fprintf(stderr, "usage: %s source.dsl case.txt off|on|default [native]\n", argv[0]);
+    if (argc != 4) {
+        fprintf(stderr, "usage: %s source.dsl case.txt off|on|default\n", argv[0]);
         return 2;
     }
     if (!strcmp(argv[3], "off")) {
-        mode = ME_JIT_OFF;
+        options.execution = ME_EXEC_INTERPRET;
     } else if (!strcmp(argv[3], "on")) {
-        mode = ME_JIT_ON;
-    } else if (strcmp(argv[3], "default")) {
+        options.execution = ME_EXEC_PREFER_JIT;
+    } else if (!strcmp(argv[3], "default")) {
+        options.execution = ME_EXEC_AUTO;
+    } else {
         fprintf(stderr, "invalid JIT policy\n");
         return 2;
     }
@@ -200,11 +198,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "missing fixture input name\n");
             goto cleanup;
         }
-        variables[v].name = names[v];
-        variables[v].dtype = input_dtype;
         specs[v] = (me_input_spec){names[v], input_dtype, 0};
-        inputs[v] = data + v * MAX_ITEMS * sizeof(double);
-        buffers[v] = (me_buffer){inputs[v], (size_t)count * dtype_size(input_dtype)};
+        buffers[v] = (me_buffer){data + v * MAX_ITEMS * sizeof(double), (size_t)count * dtype_size(input_dtype)};
     }
     for (int i = 0; i < count; i++) {
         for (int v = 0; v < nvars; v++) {
@@ -223,30 +218,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "unexpected trailing fixture content\n");
         goto cleanup;
     }
-    int64_t shape[] = {count};
-    int32_t grid[] = {count};
-    int rc;
-    if (argc == 4) {
-        me_signature signature = ME_SIGNATURE_INITIALIZER;
-        signature.inputs = specs;
-        signature.ninputs = (size_t)nvars;
-        signature.output_dtype = output_dtype;
-        signature.cardinality = ME_ELEMENTWISE;
-        me_prepare_options options = ME_PREPARE_OPTIONS_INITIALIZER;
-        options.execution = mode == ME_JIT_OFF ? ME_EXEC_INTERPRET : ME_EXEC_PREFER_JIT;
-        me_error diagnostic;
-        me_status status = me_prepare_menudet("0.1", source, &signature, &options, &kernel, &diagnostic);
-        if (status != ME_SUCCESS && strcmp(outcome, "compile_error")) {
-            fprintf(stderr, "portable compilation failed: %s\n", diagnostic.message);
-        }
-        rc = status == ME_SUCCESS ? ME_COMPILE_SUCCESS :
-            status == ME_ERR_OOM ? ME_COMPILE_ERR_OOM : ME_COMPILE_ERR_INVALID_ARG;
-    } else {
-        rc = me_compile_nd_jit(source, variables, nvars, output_dtype,
-                              1, shape, grid, grid, mode, &error, &expr);
-    }
+    me_signature signature = ME_SIGNATURE_INITIALIZER;
+    signature.inputs = specs;
+    signature.ninputs = (size_t)nvars;
+    signature.output_dtype = output_dtype;
+    signature.cardinality = ME_ELEMENTWISE;
+    me_error diagnostic = {0};
+    me_status status = me_prepare_menudet("0.1", source, &signature, &options, &kernel, &diagnostic);
     if (!strcmp(outcome, "compile_error")) {
-        if (rc == ME_COMPILE_SUCCESS || rc == ME_COMPILE_ERR_OOM) {
+        if (status == ME_SUCCESS || status == ME_ERR_OOM) {
             fprintf(stderr, "expected a semantic compilation failure\n");
             goto cleanup;
         }
@@ -254,40 +234,27 @@ int main(int argc, char **argv) {
         result = 0;
         goto cleanup;
     }
-    if (rc != ME_COMPILE_SUCCESS) {
-        const char *message = me_get_last_error_message();
-        fprintf(stderr, "compile error %d at %d: %s\n", rc, error,
-                message ? message : "no diagnostic");
+    if (status != ME_SUCCESS) {
+        fprintf(stderr, "portable compilation failed (%d): %s\n", (int)status, diagnostic.message);
         goto cleanup;
     }
-    bool jit = expr && me_expr_has_jit_kernel(expr);
-    printf("jit=%d\n", (int)jit);
-    if ((mode == ME_JIT_OFF && jit) || (argc == 5 && mode == ME_JIT_ON && !jit)) {
-        fprintf(stderr, "requested execution backend was not prepared\n");
-        goto cleanup;
-    }
-    me_eval_params params = ME_EVAL_PARAMS_DEFAULTS;
-    params.jit_mode = mode;
-    if (kernel) {
-        me_block block = ME_BLOCK_INITIALIZER;
-        block.nitems = (size_t)count;
-        me_status status = me_eval_block(kernel, buffers, (size_t)nvars,
-            (me_mut_buffer){output, (size_t)count * dtype_size(output_dtype)}, &block, NULL, NULL);
-        rc = status == ME_SUCCESS ? ME_EVAL_SUCCESS : ME_EVAL_ERR_INVALID_ARG;
-    } else {
-        rc = me_eval(expr, inputs, nvars, output, count, &params);
-    }
+    me_execution_backend backend = ME_BACKEND_NONE;
+    me_block block = ME_BLOCK_INITIALIZER;
+    block.nitems = (size_t)count;
+    status = me_eval_block_backend(kernel, buffers, (size_t)nvars,
+        (me_mut_buffer){output, (size_t)count * dtype_size(output_dtype)}, &block, NULL, &backend, NULL);
+    printf("jit=%d\n", backend == ME_BACKEND_JIT);
     if (!strcmp(outcome, "eval_error")) {
-        if (rc != ME_EVAL_ERR_INVALID_ARG) {
-            fprintf(stderr, "expected an invalid-argument evaluation error, got %d\n", rc);
+        if (status == ME_SUCCESS || status == ME_ERR_OOM) {
+            fprintf(stderr, "expected an evaluation error, got %d\n", (int)status);
             goto cleanup;
         }
         printf("eval_error\n");
         result = 0;
         goto cleanup;
     }
-    if (rc != ME_EVAL_SUCCESS) {
-        fprintf(stderr, "evaluation error %d\n", rc);
+    if (status != ME_SUCCESS) {
+        fprintf(stderr, "evaluation error %d\n", (int)status);
         goto cleanup;
     }
     for (int i = 0; i < count; i++) {
@@ -303,7 +270,6 @@ cleanup:
     if (file) {
         fclose(file);
     }
-    me_free(expr);
     me_kernel_free(kernel);
     free(source);
     free(data);

@@ -9,6 +9,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef ME_EXPORT
+#if defined(__GNUC__) || defined(__clang__)
+#define ME_EXPORT __attribute__((visibility("default")))
+#else
+#define ME_EXPORT
+#endif
+#endif
+
 #define ME_VERSION_MAJOR 1
 #define ME_VERSION_MINOR 0
 #define ME_VERSION_PATCH 0

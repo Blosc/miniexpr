@@ -2,7 +2,7 @@
 #ifndef ME_TEST_COMPLEX_COMPAT_H
 #define ME_TEST_COMPLEX_COMPAT_H
 
-#include "../src/me_complex.h"
+#include "core/complex.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846

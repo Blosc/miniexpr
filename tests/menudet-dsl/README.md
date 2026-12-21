@@ -27,18 +27,19 @@ operand-driven computation followed by final output conversion. Modular strong
 integer arithmetic, checked weak/range conversion, mixed signed/unsigned typing,
 reductions, fixed strings and ND
 coverage also live in the native portable type/interpreter/artifact unit tests.
-The `audit/` fixtures intentionally exercise different ordinary full-DSL behavior
-and run separately with the final `native` argument; they are not portable gates.
+The historical `audit/` fixtures use the retired full DSL and are excluded.
 
 ```sh
 build/tests/menudet_dsl_runner tests/menudet-dsl/affine.dsl tests/menudet-dsl/affine.txt off
 ```
 
-Policies `off`, `on` and `default` are preferences. Portable cases use
-`me_prepare_menudet` and `me_eval_block`; only the explicitly labelled native
-audit cases use compatibility compilation. The `jit` diagnostic describes the
-compatibility handle, not certification of a portable backend. The runner links
-native miniexpr, never libpython. CTest supplies loop
-caps and isolated caches; Python may opt into these fixtures with
-`MINIEXPR_MENUDET_CORPUS` and `MINIEXPR_MENUDET_RUNNER`, never sibling inference.
+The runner prepares kernels with `me_prepare_menudet`. Policies `off`, `default`
+and `on` select `ME_EXEC_INTERPRET`, `ME_EXEC_AUTO` and `ME_EXEC_PREFER_JIT`.
+After preparation succeeds, the first output line reports the backend used by
+`me_eval_block_backend`. A JIT invocation prints `jit=1`. All other invocations
+print `jit=0`, including interpreter fallback.
+
+CTest supplies loop caps and isolated caches. Python can opt into these fixtures
+with `MINIEXPR_MENUDET_CORPUS` and `MINIEXPR_MENUDET_RUNNER`. Set `ME_DSL_JIT=0`
+for clients that require interpreter output even when requesting `on`.
 Local results do not certify other platforms or universal numeric accuracy.

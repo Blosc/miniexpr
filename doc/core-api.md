@@ -1,14 +1,12 @@
 # Direct kernel preparation (1.0 contract)
 
-`miniexpr_kernel.h`, `miniexpr_grid.h` and `miniexpr_types.h` define the supported
-1.0 embedding contract. `ME_KERNEL_API_VERSION` is 1. The library remains an
-alpha release; a supported 1.x ABI begins at the 1.0 release, not at a 0.x or
-alpha pilot. Classic/full-DSL entry points remain compatibility interfaces in
-`miniexpr.h` through 1.x, preserving their existing routing rather than silently
-reinterpreting source. New input signatures do not expose C callbacks.
-No new dependencies are required. See [the API boundary audit](c-api-1.md).
+`miniexpr_kernel.h`, `miniexpr_grid.h`, `miniexpr_reduce.h` and
+`miniexpr_types.h` define the 1.0 embedding contract. `ME_KERNEL_API_VERSION`
+is 1. The library remains in alpha. The classic expression API and full DSL
+have been removed. See the [migration table](c-api-1.md) for the remaining
+`miniexpr.h` compatibility declarations.
 
-The lifecycle is:
+## Kernel lifecycle
 
 1. `me_prepare_formula` or `me_prepare_menudet` specializes source against
    concrete input types, snapshots captures, and returns an immutable kernel.
@@ -70,8 +68,7 @@ rc = me_eval_block(kernel, buffers, 2,
 me_kernel_free(kernel);
 ```
 
-Formula evaluation uses typed numerical semantics, not the full-DSL route.
-Execution preference never wraps a formula as a different language.
+Formula evaluation uses the typed interpreter.
 Formula reductions and ND context are unsupported pending the contract
 discussion. Prefer-JIT may interpret; require-JIT fails for a formula until its
 lowering is implemented.

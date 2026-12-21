@@ -114,20 +114,6 @@ jobs:
             build/tests/test_kernel_api --require-jit
         done
 
-    - name: Trace DSL JIT backend activity
-      if: ${{ false }}
-      shell: bash
-      run: |
-        set -o pipefail
-        if [ "$RUNNER_OS" == "Windows" ]; then
-          ME_DSL_TRACE=1 ctest --test-dir build -C Release -R "^test_dsl_jit_runtime_cache$" -V \
-            2>&1 | tee build/dsl-jit-trace.log
-        else
-          ME_DSL_TRACE=1 ctest --test-dir build -R "^test_dsl_jit_runtime_cache$" -V \
-            2>&1 | tee build/dsl-jit-trace.log
-        fi
-        grep -E "jit ir built:|jit runtime (built|skip|hit|stubbed):" build/dsl-jit-trace.log || true
-
     - name: Install native core distribution
       shell: bash
       run: |
@@ -190,7 +176,7 @@ jobs:
         # Individual interpreter tests already select ME_JIT_OFF/ME_DSL_JIT=0.
         # Do not globally disable the required-CC cases: CC remains independently
         # available even when the TCC backend is disabled in this build.
-        ctest --test-dir build-arm64-interpreter -LE jit-full -E "^test_dsl_jit_runtime_cache$" --output-on-failure
+        ctest --test-dir build-arm64-interpreter -LE jit-full --output-on-failure
 
   windows-arm64:
     needs: changes
@@ -226,8 +212,8 @@ jobs:
     - name: Test
       shell: bash
       run: |
-        ME_DSL_JIT=0 ctest --test-dir build-win-arm64 -C Release --timeout 120 -E "^test_dsl_jit_runtime_cache$" --output-on-failure || \
-          ME_DSL_JIT=0 ctest --test-dir build-win-arm64 -C Release --timeout 120 -E "^test_dsl_jit_runtime_cache$" --rerun-failed --output-on-failure
+        ME_DSL_JIT=0 ctest --test-dir build-win-arm64 -C Release --timeout 120 --output-on-failure || \
+          ME_DSL_JIT=0 ctest --test-dir build-win-arm64 -C Release --timeout 120 --rerun-failed --output-on-failure
 
   miniexpr-wasm32:
     needs: changes
@@ -287,28 +273,7 @@ jobs:
           | tee build-wasm32/side-module-trace.log
         grep -Eq "\\[me-dsl\\] jit runtime built: fp=.* compiler=tcc" \
           build-wasm32/side-module-trace.log
-
-    - name: Trace DSL JIT behavior (wasm32)
-      shell: bash
-      run: |
-        set -o pipefail
-        : > build-wasm32/dsl-trace.log
-        node -e 'global.Module={ENV:{ME_DSL_TRACE:"1"}}; require("./build-wasm32/tests/test_dsl_jit_ir.js");' \
-          >> build-wasm32/dsl-trace.log 2>&1
-        node -e 'global.Module={ENV:{ME_DSL_TRACE:"1"}}; require("./build-wasm32/tests/test_dsl_syntax.js");' \
-          >> build-wasm32/dsl-trace.log 2>&1
-        echo "=== DSL JIT Trace Summary (wasm32) ==="
-        if grep -E "\\[me-dsl\\] (jit ir (built|skip|reject):|jit runtime (built|skip|hit|stubbed):)" \
-             build-wasm32/dsl-trace.log > /tmp/dsl-trace-summary.raw; then
-          sed -E 's/fingerprint=[0-9a-f]+/fingerprint=<fp>/g; s/key=[0-9a-f]+/key=<key>/g' \
-            /tmp/dsl-trace-summary.raw \
-            | sort \
-            | uniq -c \
-            | sed -E 's/^ +//'
-        else
-          echo "No DSL JIT trace lines captured"
-        fi
-        echo "=== End Summary ==="
+        grep -q "source=wasm-process-cache" build-wasm32/side-module-trace.log
 
   miniexpr-wasm32-standalone:
     needs: changes
@@ -371,17 +336,13 @@ jobs:
             '-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
             '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined' \
             '-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined'
-          cmake --build build-asan --target test_grid_api \
-            test_kernel_api test_logical_operands test_nd test_pairwise_sum_core \
-            test_reduce_extrema test_dsl_menudet_interp recipe_v2_peer --parallel 4
-      - name: Qualify sanitized bridges and interpretation
+          cmake --build build-asan --parallel 4
+      - name: Qualify sanitized bridges, interpretation and JIT
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          ctest --test-dir build-asan \
-            -R '^(test_grid_api|test_kernel_api|test_logical_operands|test_nd|test_pairwise_sum_core|test_reduce_extrema|test_dsl_menudet_interp|recipe_v2_peer)$' \
-            --output-on-failure
+          ctest --test-dir build-asan --output-on-failure
 
   qualification-evidence:
     name: Publish full native qualification

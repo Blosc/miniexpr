@@ -74,19 +74,11 @@ if(NOT EMSCRIPTEN)
         ENVIRONMENT "CC=${MINIEXPR_MENUDET_CC};ME_DSL_JIT_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/menudet-jit-cache")
     endif()
   endforeach()
-  # Full-language audit regressions below intentionally retain different semantics.
   get_property(menudet_tests DIRECTORY PROPERTY TESTS)
   foreach(test_name IN LISTS menudet_tests)
-    if(test_name MATCHES "^(menudet|native)_dsl_while_cap_")
+    if(test_name MATCHES "^menudet_dsl_while_cap_")
       set_property(TEST ${test_name} APPEND PROPERTY ENVIRONMENT "ME_DSL_WHILE_MAX_ITERS=3")
     endif()
-  endforeach()
-
-  foreach(case_name nested_cast cast_argument_division)
-    add_test(NAME native_audit_${case_name}_off COMMAND menudet_dsl_runner
-      "${CMAKE_CURRENT_SOURCE_DIR}/menudet-dsl/audit/${case_name}.dsl"
-      "${CMAKE_CURRENT_SOURCE_DIR}/menudet-dsl/audit/${case_name}.txt" off native)
-    set_tests_properties(native_audit_${case_name}_off PROPERTIES TIMEOUT 30)
   endforeach()
 endif()
 
@@ -95,42 +87,34 @@ if(NOT MINIEXPR_ENABLE_TCC_JIT OR EMSCRIPTEN)
   list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_dsl_jit_libtcc\\.c$")
   list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_dsl_menudet_neon\\.c$")
 endif()
-list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "jit_kernel_stub\\.c$")
-if(EMSCRIPTEN)
-  add_library(me_jit_test_stub STATIC "${CMAKE_CURRENT_SOURCE_DIR}/jit_kernel_stub.c")
-else()
-  add_library(me_jit_test_stub SHARED "${CMAKE_CURRENT_SOURCE_DIR}/jit_kernel_stub.c")
-endif()
-target_compile_features(me_jit_test_stub PUBLIC c_std_99)
-if(NOT WIN32)
-  target_link_libraries(me_jit_test_stub PRIVATE m)
-endif()
-if(WIN32)
-  list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_threadsafe_chunk\\.c$")
-endif()
-if(EMSCRIPTEN)
-  # These rely on host runtime features that are not available in plain wasm32 CI.
-  list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_threadsafe_chunk\\.c$")
-  list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_dsl_jit_codegen\\.c$")
-  if(NOT (MINIEXPR_USE_WASM32_JIT AND MINIEXPR_WASM32_SIDE_MODULE))
-    list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_dsl_jit_runtime_cache\\.c$")
-  endif()
-  # The broad complex matrix is native-only; wasm32 runs the focused runner below.
-  list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_menudet_complex\\.c$")
-else()
-  list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_menudet_complex_wasm\\.c$")
+# The native process cache is POSIX-only. The wasm32 side-module test checks its own cache.
+if(NOT MINIEXPR_MENUDET_CC)
+  list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_dsl_jit_runtime_cache\\.c$")
 endif()
 if(NOT (EMSCRIPTEN AND MINIEXPR_USE_WASM32_JIT AND MINIEXPR_WASM32_SIDE_MODULE))
   list(FILTER MINIEXPR_TEST_SOURCES EXCLUDE REGEX "test_dsl_jit_side_module\\.c$")
 endif()
 
+set(MINIEXPR_WHITEBOX_TESTS
+  test_dsl_jit_libtcc
+  test_dsl_menudet_interp
+  test_dsl_menudet_weak_locals
+  test_menudet_power
+  test_dsl_menudet_checked
+  test_dsl_menudet_types
+  test_kernel_api
+  test_simd_math
+)
+
 foreach(test_src IN LISTS MINIEXPR_TEST_SOURCES)
   get_filename_component(test_name "${test_src}" NAME_WE)
   add_executable("${test_name}" "${test_src}")
   target_compile_definitions("${test_name}" PRIVATE MINIEXPR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-  target_compile_definitions("${test_name}"
-    PRIVATE ME_DSL_JIT_TEST_STUB_SO_PATH="$<TARGET_FILE:me_jit_test_stub>")
-  target_link_libraries("${test_name}" PRIVATE ${MINIEXPR_DEFAULT_LIB} ${MINIEXPR_THREADS_LIB})
+  if(test_name IN_LIST MINIEXPR_WHITEBOX_TESTS)
+    target_link_libraries("${test_name}" PRIVATE ${MINIEXPR_WHITEBOX_LIB} ${MINIEXPR_THREADS_LIB})
+  else()
+    target_link_libraries("${test_name}" PRIVATE ${MINIEXPR_DEFAULT_LIB} ${MINIEXPR_THREADS_LIB})
+  endif()
   if(EMSCRIPTEN)
     # Match the 1 MiB stack used by the other WASM test runners.
     target_link_options("${test_name}" PRIVATE "-sSTACK_SIZE=1048576")
@@ -161,33 +145,27 @@ foreach(test_src IN LISTS MINIEXPR_TEST_SOURCES)
   endif()
   if(EMSCRIPTEN AND test_name STREQUAL "test_function_order")
     target_link_options("${test_name}" PRIVATE
-      "SHELL:--embed-file ${CMAKE_SOURCE_DIR}/src/functions.c@/src/functions.c")
+      "SHELL:--embed-file ${CMAKE_SOURCE_DIR}/src/core/ast_parser.c@/src/core/ast_parser.c")
   endif()
   if(EMSCRIPTEN AND test_name STREQUAL "test_dsl_jit_side_module")
     target_link_options("${test_name}" PRIVATE
-      "SHELL:--pre-js ${CMAKE_SOURCE_DIR}/src/me_jit_glue.js"
+      "SHELL:--pre-js ${CMAKE_CURRENT_SOURCE_DIR}/../src/me_jit_glue.js"
       "-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,stackSave,stackAlloc,stackRestore,lengthBytesUTF8,stringToUTF8")
-  endif()
-  if(EMSCRIPTEN AND test_name STREQUAL "test_dsl_jit_runtime_cache")
-    target_link_options("${test_name}" PRIVATE
-      "SHELL:--pre-js ${CMAKE_SOURCE_DIR}/src/me_jit_glue.js"
-      "-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,stackSave,stackAlloc,stackRestore,lengthBytesUTF8,stringToUTF8")
-  endif()
-  if(test_name STREQUAL "test_dsl_jit_runtime_cache")
-    add_dependencies("${test_name}" me_jit_test_stub)
   endif()
   add_test(NAME "${test_name}" COMMAND "${test_name}")
   if(NOT test_name MATCHES "^test_dsl_jit_" AND NOT test_name STREQUAL "test_dsl_menudet_neon")
     set_tests_properties("${test_name}" PROPERTIES ENVIRONMENT "ME_DSL_JIT=0")
   endif()
-  if(test_name STREQUAL "test_dsl_masked_locals")
-    set_property(TEST "${test_name}" APPEND PROPERTY ENVIRONMENT "ME_DSL_WHILE_MAX_ITERS=3")
-    set_tests_properties("${test_name}" PROPERTIES TIMEOUT 30)
-  endif()
 endforeach()
 
+set_tests_properties(test_simd_math PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME kernel_formula_environment COMMAND test_kernel_api --formula-environment)
 if(MINIEXPR_MENUDET_CC)
+  set_tests_properties(test_dsl_jit_runtime_cache PROPERTIES TIMEOUT 120
+    ENVIRONMENT "CC=${MINIEXPR_MENUDET_CC};ME_DSL_JIT_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/runtime-jit-cache;ME_DSL_JIT_POS_CACHE=1")
+  if(MINIEXPR_NEEDS_BUNDLED_TINYCC)
+    target_compile_definitions(test_dsl_jit_runtime_cache PRIVATE TEST_BUNDLED_TCC=1)
+  endif()
   add_test(NAME kernel_api_require_jit COMMAND test_kernel_api --require-jit)
   set_tests_properties(kernel_api_require_jit PROPERTIES TIMEOUT 120
     ENVIRONMENT "CC=${MINIEXPR_MENUDET_CC};ME_DSL_JIT_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/kernel-api-jit-cache")

@@ -11,8 +11,7 @@
 extern "C" {
 #endif
 
-/* 1.0 embedding contract. No JSON dependency. Existing miniexpr.h entry points
- * remain compatibility interfaces with their original source-language routing. */
+/* 1.0 embedding contract for typed formulas and Menudet kernels. */
 #define ME_KERNEL_API_VERSION 1
 typedef struct me_kernel me_kernel;
 
@@ -214,8 +213,8 @@ typedef union {
     long double alignment;
     unsigned char opaque[256];
 } me_fp_scope;
-me_status me_fp_scope_begin(me_fp_scope *scope, me_fp_status *status, me_error *error);
-me_status me_fp_scope_end(me_fp_scope *scope, me_error *error);
+ME_EXPORT me_status me_fp_scope_begin(me_fp_scope *scope, me_fp_status *status, me_error *error);
+ME_EXPORT me_status me_fp_scope_end(me_fp_scope *scope, me_error *error);
 
 typedef enum {
     ME_RUN_PREPARED = 0,
@@ -240,37 +239,37 @@ typedef struct {
  * preference never changes syntax or typing; require-JIT reports unsupported.
  * Menudet accepts "0.1" and the annotated "0.2" language.
  * Input annotations require exact dtypes; return annotations convert last. */
-me_status me_prepare_formula(const char *source, const me_signature *signature,
+ME_EXPORT me_status me_prepare_formula(const char *source, const me_signature *signature,
     const me_prepare_options *options, me_kernel **out, me_error *error);
-me_status me_prepare_menudet(const char *version, const char *source,
+ME_EXPORT me_status me_prepare_menudet(const char *version, const char *source,
     const me_signature *signature, const me_prepare_options *options,
     me_kernel **out, me_error *error);
 
 /* O(1), allocation-free; reports final output, not intermediate arithmetic.
  * Initialize out with ME_KERNEL_INFO_INITIALIZER. */
-me_status me_describe(const me_kernel *kernel, me_kernel_info *out);
+ME_EXPORT me_status me_describe(const me_kernel *kernel, me_kernel_info *out);
 
 /* Typed runtime-slot introspection for host planners. Captures are excluded.
  * Input names are not runtime bindings; describe_input returns name=NULL.
  * No allocations, retained pointers or artifact dependency. */
 #define ME_KERNEL_INPUT_INFO_API 1
-me_status me_describe_input_count(const me_kernel *kernel, size_t *count);
-me_status me_describe_input(const me_kernel *kernel, size_t slot, me_input_spec *out);
+ME_EXPORT me_status me_describe_input_count(const me_kernel *kernel, size_t *count);
+ME_EXPORT me_status me_describe_input(const me_kernel *kernel, size_t slot, me_input_spec *out);
 
 /* Prepared availability is not an invocation route: empty blocks and scalar
  * control flow may run no generated code even when this returns true. */
 #define ME_KERNEL_BACKEND_INFO_API 1
-bool me_kernel_has_jit(const me_kernel *kernel);
+ME_EXPORT bool me_kernel_has_jit(const me_kernel *kernel);
 
 /* Extended kernel metadata getters without artifact/JSON linkage.
  * Inferred dtype precedes any explicit final output conversion. */
 #define ME_KERNEL_METADATA_API 1
-me_dtype me_kernel_inferred_dtype(const me_kernel *kernel);
-const char *me_kernel_entry_point(const me_kernel *kernel);
-const char *me_kernel_execution_kind(const me_kernel *kernel);
-const char *me_kernel_math_backend(const me_kernel *kernel);
-const char *me_kernel_sleef_accuracy(const me_kernel *kernel);
-const char *me_kernel_fp_mode(const me_kernel *kernel);
+ME_EXPORT me_dtype me_kernel_inferred_dtype(const me_kernel *kernel);
+ME_EXPORT const char *me_kernel_entry_point(const me_kernel *kernel);
+ME_EXPORT const char *me_kernel_execution_kind(const me_kernel *kernel);
+ME_EXPORT const char *me_kernel_math_backend(const me_kernel *kernel);
+ME_EXPORT const char *me_kernel_sleef_accuracy(const me_kernel *kernel);
+ME_EXPORT const char *me_kernel_fp_mode(const me_kernel *kernel);
 
 /* Conservative sufficient proof, not a cardinality/JIT heuristic. False means
  * unproven. Certifies context-free straight-line real arithmetic and bounded
@@ -278,7 +277,7 @@ const char *me_kernel_fp_mode(const me_kernel *kernel);
  * without potentially failing conversions; callers still own reducer order
  * and final FP raise policy. Does not certify callback concurrency. */
 #define ME_KERNEL_PARTITION_INFO_API 1
-bool me_kernel_is_partitionable(const me_kernel *kernel);
+ME_EXPORT bool me_kernel_is_partitionable(const me_kernel *kernel);
 
 typedef enum {
     ME_BACKEND_NONE = 0,
@@ -296,7 +295,7 @@ typedef enum {
  * ME_RUN_INTERPRET bypasses a prepared JIT, even after REQUIRE_JIT preparation.
  * NULL options or a zero execution field select ME_RUN_PREPARED. No compilation or replay
  * occurs during evaluation; the interpreter implements the same semantics. */
-me_status me_eval_block(const me_kernel *kernel, const me_buffer *inputs,
+ME_EXPORT me_status me_eval_block(const me_kernel *kernel, const me_buffer *inputs,
     size_t ninputs, me_mut_buffer output, const me_block *block,
     const me_run_options *options, me_error *error);
 
@@ -304,11 +303,11 @@ me_status me_eval_block(const me_kernel *kernel, const me_buffer *inputs,
  * reset to NONE before validation. It records the route actually entered,
  * including failed evaluations, not the preparation preference. Empty
  * elementwise blocks report NONE. No kernel state is mutated. */
-me_status me_eval_block_backend(const me_kernel *kernel, const me_buffer *inputs,
+ME_EXPORT me_status me_eval_block_backend(const me_kernel *kernel, const me_buffer *inputs,
     size_t ninputs, me_mut_buffer output, const me_block *block,
     const me_run_options *options, me_execution_backend *backend, me_error *error);
 
-void me_kernel_free(me_kernel *kernel); /* NULL-safe; not concurrent with use. */
+ME_EXPORT void me_kernel_free(me_kernel *kernel); /* NULL-safe; not concurrent with use. */
 
 #ifdef __cplusplus
 }

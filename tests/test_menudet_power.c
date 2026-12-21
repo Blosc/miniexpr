@@ -1,7 +1,7 @@
-#include "dsl_compile_internal.h"
-#include "dsl_eval_internal.h"
-#include "dsl_menudet_expr.h"
-#include "dsl_menudet_fp.h"
+#include "dsl/compile.h"
+#include "dsl/eval.h"
+#include "dsl/menudet_expr.h"
+#include "dsl/menudet_fp.h"
 #include "dsl_jit_test.h"
 #ifdef NDEBUG
 #undef NDEBUG

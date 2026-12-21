@@ -39,8 +39,8 @@ typedef struct {
 /* Storage-neutral 1.0 padded-grid adapter. Copies C-order geometry.
  * Rank zero denotes one scalar block. Nonzero rank requires positive physical
  * chunk/block extents, even for an empty logical domain. */
-me_status me_grid_create(const me_grid_spec *spec, me_grid **out, me_error *error);
-me_status me_grid_describe_block(const me_grid *grid, int64_t nchunk, int64_t nblock,
+ME_EXPORT me_status me_grid_create(const me_grid_spec *spec, me_grid **out, me_error *error);
+ME_EXPORT me_status me_grid_describe_block(const me_grid *grid, int64_t nchunk, int64_t nblock,
     me_grid_block_info *out, me_error *error);
 
 /* Buffers start at one physical block, not at an array or chunk. Elementwise
@@ -49,10 +49,10 @@ me_status me_grid_describe_block(const me_grid *grid, int64_t nchunk, int64_t nb
  * Partially padded inputs are gathered into call-local compact scratch.
  * Fully padded scalar groups retain the kernel's empty-reduction behavior.
  * Output must be disjoint from the entire physical input spans. */
-me_status me_grid_eval_block(const me_grid *grid, const me_kernel *kernel,
+ME_EXPORT me_status me_grid_eval_block(const me_grid *grid, const me_kernel *kernel,
     int64_t nchunk, int64_t nblock, const me_buffer *inputs, size_t ninputs,
     me_mut_buffer output, const me_run_options *options, me_error *error);
-void me_grid_free(me_grid *grid);
+ME_EXPORT void me_grid_free(me_grid *grid);
 
 #ifdef __cplusplus
 }

@@ -22,49 +22,98 @@ endif()
 include(cmake/MiniexprOptions.cmake)
 
 set(MINIEXPR_SOURCES
-  src/miniexpr.c
-  src/miniexpr_kernel.c
-  src/miniexpr_grid.c
-  src/miniexpr_pairwise_sum.c
-  src/miniexpr_reduce.c
-  src/miniexpr_eval_nd.c
-  src/miniexpr_eval_dsl_nd.c
-  src/miniexpr_eval_reduce.c
-  src/miniexpr_varlen.c
-  src/dsl_compile.c
-  src/dsl_compile_support.c
-  src/dsl_eval.c
-  src/dsl_parser.c
-  src/dsl_math_policy.c
-  src/dsl_menudet.c
-  src/dsl_menudet_types.c
-  src/dsl_menudet_expr.c
-  src/dsl_menudet_batch.c
-  src/dsl_menudet_batch_complex.c
-  src/dsl_menudet_jit.c
-  src/dsl_menudet_neon.c
-  src/dsl_menudet_avx2.c
-  src/dsl_menudet_avx512.c
-  src/dsl_menudet_math_fuse.c
-  src/dsl_compare.c
-  src/dsl_jit_ir.c
-  src/dsl_jit_cgen.c
-  src/dsl_jit_backend_cc.c
-  src/dsl_jit_backend_libtcc.c
-  src/dsl_jit_backend_wasm32.c
-  src/dsl_jit_runtime_cache.c
-  src/dsl_jit_runtime_host.c
-  src/dsl_jit_runtime_nonhost.c
-  src/functions.c
-  src/functions-simd.c
+  src/core/ast_parser.c
+  src/core/compile.c
+  src/core/grid.c
+  src/core/kernel.c
+  src/core/strings.c
+  src/reduce/pairwise_sum.c
+  src/reduce/reduce.c
+  src/simd/math_dispatch.c
+  src/simd/sleef_dp.c
+  src/simd/sleef_sp.c
+  src/dsl/compare.c
+  src/dsl/compile.c
+  src/dsl/compile_support.c
+  src/dsl/eval.c
+  src/dsl/math_policy.c
+  src/dsl/menudet_batch.c
+  src/dsl/menudet_batch_complex.c
+  src/dsl/menudet_cgen.c
+  src/dsl/menudet_expr.c
+  src/dsl/menudet_types.c
+  src/dsl/menudet_validate.c
+  src/dsl/parser.c
+  src/simd_jit/avx2.c
+  src/simd_jit/avx512.c
+  src/simd_jit/common.c
+  src/simd_jit/math_fuse.c
+  src/simd_jit/neon.c
+  src/jit/backend_cc.c
+  src/jit/backend_libtcc.c
+  src/jit/backend_wasm32.c
+  src/jit/runtime_cache.c
+  src/jit/runtime_host.c
 )
 
 if(MSVC)
-  set_source_files_properties(src/dsl_menudet_batch.c src/miniexpr_pairwise_sum.c src/miniexpr_reduce.c PROPERTIES
+  set_source_files_properties(src/dsl/menudet_batch.c src/reduce/pairwise_sum.c src/reduce/reduce.c PROPERTIES
     COMPILE_OPTIONS "/fp:precise")
 else()
-  set_source_files_properties(src/dsl_menudet_batch.c src/miniexpr_pairwise_sum.c src/miniexpr_reduce.c PROPERTIES
+  set_source_files_properties(src/dsl/menudet_batch.c src/reduce/pairwise_sum.c src/reduce/reduce.c PROPERTIES
     COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
+
+# Optimize cold compile-time/setup/emitter TUs for code size while keeping all
+# hot runtime evaluation, SIMD, reduction, and fused-plan TUs at Release -O3.
+set(MINIEXPR_COLD_SOURCES
+  src/core/ast_parser.c
+  src/core/compile.c
+  src/dsl/compare.c
+  src/dsl/compile.c
+  src/dsl/compile_support.c
+  src/dsl/math_policy.c
+  src/dsl/menudet_cgen.c
+  src/dsl/menudet_validate.c
+  src/dsl/parser.c
+  src/simd_jit/avx2.c
+  src/simd_jit/avx512.c
+  src/simd_jit/common.c
+  src/simd_jit/neon.c
+  src/jit/backend_cc.c
+  src/jit/backend_libtcc.c
+  src/jit/backend_wasm32.c
+  src/jit/runtime_cache.c
+  src/jit/runtime_host.c
+)
+if(MSVC)
+  set_source_files_properties(${MINIEXPR_COLD_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:/Os>")
+else()
+  set_source_files_properties(${MINIEXPR_COLD_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-Os>")
+endif()
+
+if(MINIEXPR_USE_SLEEF AND NOT EMSCRIPTEN)
+  if(MSVC)
+    set(_sleef_flags /fp:precise)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+      list(APPEND _sleef_flags /arch:AVX2)
+    endif()
+  else()
+    set(_sleef_flags -fno-fast-math -ffp-contract=off)
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+      # Cross and universal builds can target a different CPU from the host.
+      if("x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES)
+        list(APPEND _sleef_flags -Xarch_x86_64 -mavx2 -Xarch_x86_64 -mfma)
+      endif()
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+      list(APPEND _sleef_flags -mavx2 -mfma)
+    endif()
+  endif()
+  set_source_files_properties(src/simd/sleef_dp.c src/simd/sleef_sp.c PROPERTIES
+    COMPILE_OPTIONS "${_sleef_flags}")
+  unset(_sleef_flags)
 endif()
 
 include(cmake/MiniexprFetchDeps.cmake)
@@ -79,11 +128,16 @@ function(miniexpr_setup_target target_name)
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
   target_compile_features(${target_name} PUBLIC c_std_99)
+  if(NOT MSVC)
+    target_compile_options(${target_name} PRIVATE
+      -fvisibility=hidden
+      -ffunction-sections
+      -fdata-sections)
+  endif()
   if(MINIEXPR_USE_SLEEF)
     target_compile_definitions(${target_name} PRIVATE ME_USE_SLEEF=1)
     target_include_directories(${target_name} PRIVATE
-      # SLEEF .c includes pull helper headers multiple times; shims add include guards.
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/sleef_compat"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/simd"
       "${sleef_SOURCE_DIR}"
       "${sleef_SOURCE_DIR}/src"
       "${sleef_SOURCE_DIR}/src/common"
@@ -123,7 +177,7 @@ function(miniexpr_setup_target target_name)
   if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
     # Builtin dispatch uses function addresses as operation identities. Release
     # ICF must not merge distinct callbacks (e.g. real/conj for Boolean inputs).
-    target_link_options(${target_name} PUBLIC "/OPT:NOICF")
+    target_link_options(${target_name} PUBLIC "/OPT:NOICF" "/OPT:REF")
     set(_miniexpr_builtins_names)
     if(CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"
        OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AARCH64|arm64|aarch64)$")
@@ -189,6 +243,10 @@ if(MINIEXPR_BUILD_SHARED)
   miniexpr_add_library_target(miniexpr SHARED)
   if(WIN32)
     set_target_properties(miniexpr PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  elseif(APPLE)
+    target_link_options(miniexpr PRIVATE -Wl,-dead_strip)
+  elseif(UNIX AND NOT EMSCRIPTEN)
+    target_link_options(miniexpr PRIVATE -Wl,--gc-sections)
   endif()
 endif()
 
@@ -270,6 +328,13 @@ endif()
 
 if(MINIEXPR_BUILD_TESTS)
   enable_testing()
+  # Resolve library sources and their per-file flags in this directory.
+  if(TARGET miniexpr_static)
+    set(MINIEXPR_WHITEBOX_LIB miniexpr_static)
+  else()
+    miniexpr_add_library_target(miniexpr_whitebox_static STATIC)
+    set(MINIEXPR_WHITEBOX_LIB miniexpr_whitebox_static)
+  endif()
   add_subdirectory(tests)
 endif()
 

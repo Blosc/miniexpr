@@ -1,5 +1,8 @@
 # NumPy Integration for MiniExpr
 
+> Historical 0.x tutorial. The classic C API used below has been removed.
+> See the [migration guide](c-api-1.md) and [current examples](../examples/README.md).
+
 This document explains how to integrate miniexpr with NumPy arrays in Python bindings.
 
 ## Overview

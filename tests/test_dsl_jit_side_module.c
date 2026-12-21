@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "../src/miniexpr.h"
+#include "../src/miniexpr_kernel.h"
 #include "minctest.h"
 
 #if defined(__EMSCRIPTEN__)
@@ -50,31 +51,38 @@ EM_JS(void, test_wasm_side_free, (int idx), {
 #endif
 
 static int eval_simple_kernel(const char *src, int expect_jit, double expected_offset) {
-    me_variable vars[] = {{"x", ME_FLOAT64}};
-    int err = 0;
-    me_expr *expr = NULL;
-    if (me_compile(src, vars, 1, ME_FLOAT64, &err, &expr) != ME_COMPILE_SUCCESS || !expr) {
-        printf("  FAILED: compile error at %d\n", err);
-        me_free(expr);
+    me_input_spec ins[] = {{"x", ME_FLOAT64, 0}};
+    me_signature sig = ME_SIGNATURE_INITIALIZER;
+    sig.inputs = ins;
+    sig.ninputs = 1;
+    sig.output_dtype = ME_FLOAT64;
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_PREFER_JIT;
+    me_kernel *kernel = NULL;
+    me_error err = {0};
+    if (me_prepare_menudet("0.1", src, &sig, &opts, &kernel, &err) != ME_SUCCESS || !kernel) {
+        printf("  FAILED: compile error: %s\n", err.message);
         return 1;
     }
 
-    int has_jit = me_expr_has_jit_kernel(expr) ? 1 : 0;
+    int has_jit = me_kernel_has_jit(kernel) ? 1 : 0;
     if (has_jit != expect_jit) {
         printf("  FAILED: expected has_jit=%d got %d\n", expect_jit, has_jit);
-        me_free(expr);
+        me_kernel_free(kernel);
         return 1;
     }
 
     double in[4] = {0.0, 1.0, 2.0, 3.0};
     double out[4] = {0.0, 0.0, 0.0, 0.0};
-    const void *inputs[] = {in};
-    if (me_eval(expr, inputs, 1, out, 4, NULL) != ME_EVAL_SUCCESS) {
-        printf("  FAILED: eval failed\n");
-        me_free(expr);
+    me_buffer bufs[] = {{in, sizeof(in)}};
+    me_block blk = ME_BLOCK_INITIALIZER;
+    blk.nitems = 4;
+    if (me_eval_block(kernel, bufs, 1, (me_mut_buffer){out, sizeof(out)}, &blk, NULL, &err) != ME_SUCCESS) {
+        printf("  FAILED: eval failed: %s\n", err.message);
+        me_kernel_free(kernel);
         return 1;
     }
-    me_free(expr);
+    me_kernel_free(kernel);
 
     for (int i = 0; i < 4; i++) {
         double expected = in[i] + expected_offset;
@@ -87,31 +95,38 @@ static int eval_simple_kernel(const char *src, int expect_jit, double expected_o
 }
 
 static int eval_int64_passthrough_kernel(const char *src, int expect_jit) {
-    me_variable vars[] = {{"x", ME_INT64}};
-    int err = 0;
-    me_expr *expr = NULL;
-    if (me_compile(src, vars, 1, ME_INT64, &err, &expr) != ME_COMPILE_SUCCESS || !expr) {
-        printf("  FAILED: int64 compile error at %d\n", err);
-        me_free(expr);
+    me_input_spec ins[] = {{"x", ME_INT64, 0}};
+    me_signature sig = ME_SIGNATURE_INITIALIZER;
+    sig.inputs = ins;
+    sig.ninputs = 1;
+    sig.output_dtype = ME_INT64;
+    me_prepare_options opts = ME_PREPARE_OPTIONS_INITIALIZER;
+    opts.execution = ME_EXEC_PREFER_JIT;
+    me_kernel *kernel = NULL;
+    me_error err = {0};
+    if (me_prepare_menudet("0.1", src, &sig, &opts, &kernel, &err) != ME_SUCCESS || !kernel) {
+        printf("  FAILED: int64 compile error: %s\n", err.message);
         return 1;
     }
 
-    int has_jit = me_expr_has_jit_kernel(expr) ? 1 : 0;
+    int has_jit = me_kernel_has_jit(kernel) ? 1 : 0;
     if (has_jit != expect_jit) {
         printf("  FAILED: int64 expected has_jit=%d got %d\n", expect_jit, has_jit);
-        me_free(expr);
+        me_kernel_free(kernel);
         return 1;
     }
 
     int64_t in[4] = {0, 1, 2, 3};
     int64_t out[4] = {-1, -1, -1, -1};
-    const void *inputs[] = {in};
-    if (me_eval(expr, inputs, 1, out, 4, NULL) != ME_EVAL_SUCCESS) {
-        printf("  FAILED: int64 eval failed\n");
-        me_free(expr);
+    me_buffer bufs[] = {{in, sizeof(in)}};
+    me_block blk = ME_BLOCK_INITIALIZER;
+    blk.nitems = 4;
+    if (me_eval_block(kernel, bufs, 1, (me_mut_buffer){out, sizeof(out)}, &blk, NULL, &err) != ME_SUCCESS) {
+        printf("  FAILED: int64 eval failed: %s\n", err.message);
+        me_kernel_free(kernel);
         return 1;
     }
-    me_free(expr);
+    me_kernel_free(kernel);
 
     for (int i = 0; i < 4; i++) {
         if (out[i] != in[i]) {
@@ -139,7 +154,8 @@ int main(void) {
     printf("=== Side-module wasm32 JIT helper registration test ===\n");
 
     me_register_wasm_jit_helpers(test_wasm_side_instantiate, test_wasm_side_free);
-    if (eval_simple_kernel(src, 1, 5.0) != 0) {
+    /* A second preparation must reuse the registered module. */
+    if (eval_simple_kernel(src, 1, 5.0) != 0 || eval_simple_kernel(src, 1, 5.0) != 0) {
         me_register_wasm_jit_helpers(NULL, NULL);
         return 1;
     }

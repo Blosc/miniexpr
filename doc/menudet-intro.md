@@ -8,7 +8,7 @@ While **Menudet** defines the portable language specification, syntax, and compu
 
 ## Status: Beta (Feature & API Freeze)
 
-Menudet is currently at version **0.1 (beta)**. 
+Menudet is currently at version **0.1 (beta)**.
 
 Entering beta means that the core language grammar, public C APIs ([`me_validate_menudet()`](../src/miniexpr.h)), artifact formats, and numerical semantics are **frozen** for the 0.1 release line. Ongoing work during the beta period is dedicated to:
 - Edge-case testing and numerical validation against NumPy 2.x.
@@ -24,7 +24,7 @@ Once proven stable across all target environments, Menudet will transition to **
 In Menudet, portability is realized across four fundamental dimensions:
 
 ### 1. Cross-Platform Numerical Determinism
-The exact same Menudet program computes bit-accurate, identical numerical results regardless of the host operating system or CPU architecture (x86_64, aarch64, or wasm32):
+Menudet defines arithmetic across x86-64, AArch64 and wasm32. Transcendental results may vary with the selected math library.
 - Conforms to **NumPy 2.x** numerical promotion and computation rules.
 - Eliminates host-compiler and hardware quirks (such as C undefined behaviors and CPU division traps).
 - Enforces strict IEEE 754 rules: ties-even rounding for `round()` and `rint()`, deterministic signed zero handling, and defined NaN propagation.
@@ -41,10 +41,10 @@ Menudet kernels can be serialized into standalone, self-contained JSON computati
 - If JIT compilation is unavailable (for example, on locked-down environments that deny executable memory allocations / W^X, or on mobile/WASM sandboxes), Menudet kernels transparently fall back to the interpreter with no changes in results.
 
 ### 4. Sandboxing & Safety
-Unlike unrestricted native C extensions, Menudet execution is safe:
+The language limits what source programs can express. Hosts still control compiler settings and execution resources.
 - No arbitrary pointer dereferencing or unmanaged memory allocation.
 - No I/O, networking, or host environment side-effects.
-- Guaranteed loop boundaries (e.g. safety iteration caps on `while` loops).
+- A configurable iteration cap for `while` loops.
 
 ---
 
@@ -82,73 +82,30 @@ def normalize(x, mean, std):
     return 0.0
 ```
 
-### Validating and Compiling in C
+### Preparing the function in C
+
+The [complete C example](../examples/02_menudet_kernel.c) shows the preparation
+and evaluation lifecycle. For `normalize`, supply `x` as a runtime input and
+capture the two scalar parameters at preparation.
 
 ```c
-#include "miniexpr.h"
-#include <stdio.h>
-
-const char *source =
-    "def normalize(x, mean, std):\n"
-    "    if std > 1e-6:\n"
-    "        return (x - mean) / std\n"
-    "    return 0.0\n";
-
-me_variable sig[] = {
-    {"x", ME_FLOAT64},
-    {"mean", ME_FLOAT64},
-    {"std", ME_FLOAT64}
+double mean = 20.0, std = 5.0;
+me_input_spec input = {"x", ME_FLOAT64, 0};
+me_capture captures[] = {
+    {{"mean", ME_FLOAT64, 0}, &mean, ME_CAPTURE_TYPED},
+    {{"std", ME_FLOAT64, 0}, &std, ME_CAPTURE_TYPED}
 };
-
-// 1. Validate signature against the frozen Menudet 0.1 profile
-me_menudet_error diag;
-if (me_validate_menudet(source, ME_MENUDET_DSL_VERSION, sig, 3, ME_FLOAT64, &diag) != ME_MENUDET_SUCCESS) {
-    fprintf(stderr, "Validation error at line %d: %s\n", diag.line, diag.message);
-    return -1;
-}
-
-// 2. Compile for evaluation
-int err;
-me_expr *expr = NULL;
-if (me_compile(source, sig, 3, ME_FLOAT64, &err, &expr) != ME_COMPILE_SUCCESS) {
-    fprintf(stderr, "Compile error: %s\n", me_get_last_error_message());
-    return -1;
-}
-
-// 3. Evaluate over data buffers
-double x_data[] = {10.0, 20.0, 30.0};
-double mean_val = 20.0;
-double std_val = 5.0;
-double out[3];
-const void *ptrs[] = {x_data, &mean_val, &std_val};
-
-me_eval(expr, ptrs, 3, out, 3, NULL);
-// out: [-2.0, 0.0, 2.0]
-
-me_free(expr);
+me_signature sig = ME_SIGNATURE_INITIALIZER;
+sig.inputs = &input;
+sig.ninputs = 1;
+sig.captures = captures;
+sig.ncaptures = 2;
 ```
 
----
+Pass `&sig` to `me_prepare_menudet` with version `"0.1"` and the source above.
+The kernel copies the captures. Only `x` needs a buffer at evaluation.
+For input `[10, 20, 30]`, the output is `[-2, 0, 2]`.
 
-## Documentation Map
-
-- **Language & Programming Guides**:
-  - [doc/dsl-usage.md](dsl-usage.md): Practical guide for writing kernels, configuring JIT, and integrating UDFs.
-  - [doc/menudet-syntax.md](menudet-syntax.md): Canonical reference for grammar, statements, pragmas, and expressions.
-  - [doc/strings.md](strings.md): Working with UCS-4 strings (`ME_STRING`), bytes (`ME_BYTES`), and Arrow variable-length output (`me_eval_varlen()`).
-
-- **Menudet Specifications**:
-  - [doc/dsl-spec/0.1.md](dsl-spec/0.1.md): Formal Menudet 0.1 language specification.
-  - [doc/dsl-spec/artifact-0.1.md](dsl-spec/artifact-0.1.md): JSON artifact serialization schema and contract.
-  - [doc/dsl-spec/features-0.1.json](dsl-spec/features-0.1.json): Machine-readable feature matrix.
-
-- **NumPy Conformance**:
-  - [doc/numpy-functions-0.1.md](numpy-functions-0.1.md): Function matrix and transcendental status rules.
-  - [doc/numpy-arithmetic-0.1.md](numpy-arithmetic-0.1.md): Type promotion, casting, and arithmetic rules.
-  - [doc/numpy-compat-checkpoint.md](numpy-compat-checkpoint.md): Conformance checkpoints and test methodology.
-
-- **Arrays, Graphs & Native Execution**:
-  - [doc/chunk-processing.md](chunk-processing.md): Chunked array evaluation patterns.
-  - [doc/parallel-processing.md](parallel-processing.md): Thread-safe evaluation and multithreading.
-  - [doc/native-execution.md](native-execution.md): Host executors and native execution pipeline.
-  - [doc/native-graphs-1.md](native-graphs-1.md): Multi-stage numerical computation graphs.
+See the [programming guide](dsl-usage.md), [syntax reference](menudet-syntax.md),
+[0.1 specification](dsl-spec/0.1.md) and [0.2 annotations](dsl-spec/0.2.md).
+For serialization in a host application, see the [artifact format](dsl-spec/artifact-0.1.md).

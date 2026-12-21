@@ -6,40 +6,15 @@ This document collects developer-facing build options, internal execution semant
 
 ## Evaluation & API Semantics
 
-The primary user-facing API reference lives in [README.md](README.md) and [src/miniexpr.h](src/miniexpr.h).
+Start with [the kernel and grid API](doc/core-api.md) and the
+[C API migration guide](doc/c-api-1.md). Supply explicit input types and use
+`ME_AUTO` to infer the output dtype. Set an exact byte width for each fixed-width
+string or bytes input. Hosts own variable-length storage.
 
-The provisional 1.0 direct preparation API is in
-[`src/miniexpr_kernel.h`](src/miniexpr_kernel.h); see
-[`doc/core-api.md`](doc/core-api.md) and the
-[Menudet 0.2 annotation draft](doc/dsl-spec/0.2.md). It is JSON-independent;
-existing entry points remain available during downstream migration.
-
-### `dtype` Compilation Modes
-The `dtype` argument to `me_compile()` has two mutually exclusive modes:
-1. **Uniform Type**: Provide an explicit type (e.g. `ME_FLOAT64`). All variables must use `ME_AUTO`.
-2. **Mixed Types / Type Inference**: Set `dtype` to `ME_AUTO`. All variables must have explicit types, and the result type is inferred via NumPy 2.x promotion rules.
-
-Mixing modes causes compilation to fail.
-
-### ND / Padded Block Evaluation
-- `shape`, `chunkshape`, and `blockshape` are in C-contiguous order.
-- `me_eval_nd()` computes only valid (unpadded) elements for chunk `nchunk` and block `nblock`, zero-filling the padded tail in non-scalar output buffers.
-- `me_nd_valid_nitems()` reports the count of valid elements in a given block.
-
-### Variable-Length Arrow Output (`me_eval_varlen`)
-For string (`ME_STRING` / UCS-4) or byte (`ME_BYTES`) outputs, `me_eval_varlen()` packs results into an Arrow-compatible layout:
-- `offsets`: `int64_t` buffer of `(block_nitems + 1)` entries (`offsets[0] == 0`).
-- `data`: Contiguous byte buffer containing UTF-8 (Arrow `large_string`) or verbatim bytes (Arrow `large_binary`).
-- `me_varlen_data_bound()` calculates the exact upper bound needed for the destination buffer, avoiding the memory overhead of worst-case fixed-width padding in storage.
-
-### Scalar Reductions
-Available scalar reductions: `sum`, `prod`, `min`, `max`, `any`, `all`.
-- Reductions collapse an operand block/chunk to a scalar and broadcast across the expression.
-- Constant subexpressions are folded at compile time (`sum(x * -2)` folds `-2`).
-- Result dtypes: integer `sum`/`prod` promote to 64-bit; `float32` accumulates in `float64` and rounds back to `float32`; `any`/`all` yield `bool`.
-- NaNs propagate in `min`/`max` if any lane is NaN.
-
----
+Use `me_grid_describe_block` to query live and padded item counts.
+`me_grid_eval_block` gathers live lanes for partial blocks and zeroes output
+padding. Menudet block reductions operate on the live group. Streaming hosts
+can also call the helpers in [miniexpr_reduce.h](src/miniexpr_reduce.h).
 
 ## Building & CMake Options
 
@@ -80,7 +55,7 @@ Available scalar reductions: `sum`, `prod`, `min`, `max`, `any`, `all`.
 
 For query engines and chunked storage frameworks (such as [C-Blosc2](https://github.com/Blosc/c-blosc2)), miniexpr provides zero-dependency core C headers ([`src/miniexpr_kernel.h`](src/miniexpr_kernel.h), [`src/miniexpr_grid.h`](src/miniexpr_grid.h), and [`src/miniexpr_reduce.h`](src/miniexpr_reduce.h)):
 
-1. **Compiled Kernels**: Prepares and evaluates typed DSL and expression kernels (`me_prepare_menudet`, `me_kernel_eval`) without JSON or graph runtime dependencies.
+1. **Compiled Kernels**: Prepares and evaluates typed DSL and expression kernels (`me_prepare_menudet`, `me_eval_block`) without JSON or graph runtime dependencies.
 2. **Grid Geometry**: Provides strided N-D block/chunk indexing helpers (`miniexpr_grid.h`).
 3. **Shared Reductions**: Provides deterministic 8-way SIMD/unrolled reductions (`me_pairwise_sum_*`, `me_extrema_span`, `me_truth_span`, `me_moments_span`, `me_sum_span`, `me_prod_span`) with IEEE floating-point status preservation.
 
@@ -92,8 +67,8 @@ For full architectural details, see [doc/core-api.md](doc/core-api.md) and [doc/
 
 ### Execution Backends
 - **Bundled TinyCC (`# me:compiler=tcc`)**: Compiles directly in memory with zero disk cache. On Linux, it uses anonymous `memfd`-backed RW/RX mappings.
-- **System CC (`# me:compiler=cc`)**: Invokes an external compiler (`cc` or MSVC) to produce cached shared libraries in `TMPDIR`.
-- **Call-Local Options**: Embedders can pass `me_jit_options` to `me_compile_nd_jit_options()` to customize the compiler command, CFLAGS, cache directory, and tracing without modifying global environment variables.
+- **System CC (`# me:compiler=cc`)**: Invokes an external compiler on POSIX to produce cached shared libraries in `TMPDIR`.
+- **Call-Local Options**: Embedders can set `me_prepare_options.jit_options` to point to a `me_jit_options` structure to customize the compiler command, CFLAGS, cache directory, and tracing without modifying global environment variables.
 
 ### Internal Environment Variables (Debugging & Benchmarking)
 
@@ -103,9 +78,8 @@ For full architectural details, see [doc/core-api.md](doc/core-api.md) and [doc/
 | `ME_DSL_JIT_COMPILER` | `tcc\|cc` | Override default JIT backend compiler |
 | `ME_DSL_FP_MODE` | `strict\|contract\|fast` | Default floating-point contraction mode |
 | `ME_DSL_WHILE_MAX_ITERS` | Integer | Override safety iteration cap for `while` loops |
-| `ME_DSL_JIT_MATH_BRIDGE` | `0\|1` (default `1`) | Enable/disable runtime math-bridge lowering |
-| `ME_DSL_JIT_VEC_MATH` | `0\|1` (default `1`) | Enable/disable vector math lowering |
-| `ME_DSL_JIT_BRANCH_AWARE_IF` | `0\|1` (default `1`) | Enable branch-aware `if` lowering |
+| `ME_DSL_JIT_SIMD_FUSED` | `0\|1` (default `1`) | Enable direct SIMD lowering |
+| `ME_DSL_JIT_POS_CACHE` | `0\|1` (default `1`) | Reuse compiled kernels in the POSIX process cache |
 | `ME_DSL_JIT_DEBUG_CC` | `0\|1` (default `0`) | Print compiler output during runtime `cc` JIT builds |
 | `ME_DSL_TRACE` | `0\|1` | Print compiler and JIT diagnostic traces to stderr |
 

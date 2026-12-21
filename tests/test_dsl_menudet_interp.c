@@ -2,10 +2,10 @@
   Copyright (c) 2026 Blosc Development Team
   License: BSD 3-Clause (see LICENSE.txt)
 **********************************************************************/
-#include "dsl_compile_internal.h"
-#include "dsl_eval_internal.h"
-#include "functions.h"
-#include "dsl_menudet_expr.h"
+#include "dsl/compile.h"
+#include "dsl/eval.h"
+#include "core/builtins.h"
+#include "dsl/menudet_expr.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -35,7 +35,7 @@ static me_dsl_compiled_program *compile(const char *source, me_variable *vars, i
     if (!p) fprintf(stderr, "compile failure: %s at %d\n%s\n", reason, error, source);
     assert(p && is_dsl);
     assert(p->semantic_profile == ME_DSL_PROFILE_MENUDET_0_1);
-    assert(p->jit_request_mode == ME_JIT_OFF && !p->jit_ir && !p->jit_kernel_fn);
+    assert(p->jit_request_mode == ME_JIT_OFF && !p->jit_source_ready && !p->jit_kernel_fn);
     return p;
 }
 
@@ -54,7 +54,24 @@ static void rejected(const char *source, me_variable *vars, int nvars, const cha
     assert(!p && is_dsl && strstr(reason, message));
 }
 
+static void parse_bindings(void) {
+    me_variable x = {.name = "x", .dtype = ME_AUTO, .type = ME_VARIABLE};
+    me_expr *expr = NULL;
+    int error;
+    assert(me_parse_expr("x", &x, 1, ME_INT32, &error, &expr) == ME_COMPILE_SUCCESS);
+    assert(expr->dtype == ME_INT32 && x.dtype == ME_AUTO);
+    me_free(expr);
+
+    x.dtype = ME_FLOAT32;
+    assert(me_parse_expr("x", &x, 1, ME_FLOAT64, &error, &expr) == ME_COMPILE_SUCCESS);
+    assert(expr->dtype == ME_FLOAT32);
+    me_free(expr);
+    assert(me_parse_expr("x 'extra'", &x, 1, ME_AUTO, &error, &expr) == ME_COMPILE_ERR_PARSE);
+    assert(!expr && error > 0);
+}
+
 int main(void) {
+    parse_bindings();
     me_variable x = {.name = "x", .dtype = ME_FLOAT32, .type = ME_VARIABLE};
     float f[] = {16777216.0f, 2.0f};
     const void *inputs[] = {f};

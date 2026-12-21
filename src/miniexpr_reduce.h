@@ -36,10 +36,10 @@ typedef enum {
     ME_REDUCTION_ANY,
     ME_REDUCTION_ALL
 } me_reduction_kind;
-me_dtype me_reduce_accumulator_dtype(me_dtype source, me_reduction_kind kind, me_dtype requested);
+ME_EXPORT me_dtype me_reduce_accumulator_dtype(me_dtype source, me_reduction_kind kind, me_dtype requested);
 /* Native scalar bytes in uint64_t storage; false for extrema (no identity) or
  * non-real accumulator dtypes. */
-bool me_reduce_identity(me_reduction_kind kind, me_dtype accumulator, uint64_t *out);
+ME_EXPORT bool me_reduce_identity(me_reduction_kind kind, me_dtype accumulator, uint64_t *out);
 
 /* Stably refine an existing permutation by one native real key. NaNs sort last,
  * signed zeros tie. Scratch and keys each have count entries and do not alias. */
@@ -50,27 +50,27 @@ typedef enum {
     ME_ORDER_FLOAT16 = 64, ME_ORDER_TIME64, ME_ORDER_ISNAN32, ME_ORDER_ISNAN64, ME_ORDER_FLOAT16_NAN_FIRST,
     ME_ORDER_SWAPPED = 128
 } me_order_projection;
-size_t me_order_itemsize(unsigned key_type);
-bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
-                           int64_t *positions, int64_t *scratch, uint64_t *keys);
-bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
-                       int64_t *positions, int64_t *scratch, uint64_t *keys);
+ME_EXPORT size_t me_order_itemsize(unsigned key_type);
+ME_EXPORT bool me_argsort_refine_key(unsigned key_type, const void *values, size_t count,
+                                     int64_t *positions, int64_t *scratch, uint64_t *keys);
+ME_EXPORT bool me_argsort_refine(me_dtype dtype, const void *values, size_t count,
+                                 int64_t *positions, int64_t *scratch, uint64_t *keys);
 
 /* Stably refine positions over contiguous records of unsigned 8- or 32-bit keys. */
-bool me_argsort_refine_text(const void *values, size_t count, size_t bytes, size_t unit,
-                            int64_t *positions, int64_t *scratch);
+ME_EXPORT bool me_argsort_refine_text(const void *values, size_t count, size_t bytes, size_t unit,
+                                      int64_t *positions, int64_t *scratch);
 
 #define ME_MASKED_SUM_SPAN_API 1
 /* Add selected integer lanes modulo 2**64 and return the number selected. */
-bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_t *mask,
-                                size_t count, uint64_t *sum, size_t *selected);
+ME_EXPORT bool me_sum_masked_integer_span(me_dtype dtype, const void *values, const uint8_t *mask,
+                                          size_t count, uint64_t *sum, size_t *selected);
 
 #define ME_SATURATING_MEAN_SPAN_API 1
 /* Add selected truncated, saturated float lanes modulo 2**64. A NULL mask
  * selects every lane. The caller narrows the total to the accumulator width. */
-bool me_sum_saturating_float_span(me_dtype source, me_dtype accumulator, const void *values,
-                                  const uint8_t *mask, size_t count, uint64_t *sum,
-                                  size_t *selected, unsigned *flags);
+ME_EXPORT bool me_sum_saturating_float_span(me_dtype source, me_dtype accumulator, const void *values,
+                                            const uint8_t *mask, size_t count, uint64_t *sum,
+                                            size_t *selected, unsigned *flags);
 
 /* Serial default-accumulator spans. The caller validates buffers, supplies
  * initial accumulator bytes in uint64_t storage and owns the FP scope.
@@ -78,9 +78,9 @@ bool me_sum_saturating_float_span(me_dtype source, me_dtype accumulator, const v
  * Integer checked=false is graph modulo arithmetic; checked=true retains DSL
  * range errors. Complex values/explicit accumulator conversions are not
  * supported by these two span entry points. Output publishes only on success. */
-bool me_sum_span(me_dtype source, const void *values, size_t count,
+ME_EXPORT bool me_sum_span(me_dtype source, const void *values, size_t count,
     uint64_t initial, bool checked, uint64_t *out);
-bool me_prod_span(me_dtype source, const void *values, size_t count,
+ME_EXPORT bool me_prod_span(me_dtype source, const void *values, size_t count,
     uint64_t initial, bool checked, uint64_t *out);
 
 /* Non-short-circuiting graph/array truth reduction over a native span.
@@ -88,7 +88,7 @@ bool me_prod_span(me_dtype source, const void *values, size_t count,
  * are preserved. Quiet and signaling NaNs are truthy (matching NumPy and
  * dsl_array.c). Complex dtypes are not admitted here. */
 #define ME_TRUTH_REDUCE_API 1
-bool me_truth_span(me_dtype source, const void *values, size_t count,
+ME_EXPORT bool me_truth_span(me_dtype source, const void *values, size_t count,
     bool initial, bool all, bool *out);
 
 /* Store a reduced scalar from host-order uint64_t accumulator storage into
@@ -96,7 +96,7 @@ bool me_truth_span(me_dtype source, const void *values, size_t count,
  * big-endian hosts. Float32/float64 values live in the first 4/8 bytes of
  * `value` (as written by me_sum_span/me_prod_span/me_extrema_span). */
 #define ME_REDUCE_STORE_SCALAR_API 1
-bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
+ME_EXPORT bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
 
 /* Inclusive sum/product of contiguous real values in accumulator dtype. The caller
  * validates span extents and supplies a signed output byte stride; exact contiguous
@@ -109,29 +109,29 @@ bool me_reduce_store_scalar(me_dtype dtype, uint64_t value, void *out);
  * selected by the caller just as for ordered products. For division, a nonzero
  * contraction requests fused multiply-add in the scaled quotient.
  * The unary 'e' computes complex exponential and reports software flags. */
-bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
-                         size_t count, unsigned contraction, void *output, unsigned *flags);
-bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
-                  bool seed_first, uint64_t *state, void *output, int64_t stride);
+ME_EXPORT bool me_complex_map_span(me_dtype dtype, char op, const void *left, const void *right,
+                                   size_t count, unsigned contraction, void *output, unsigned *flags);
+ME_EXPORT bool me_scan_span(me_dtype dtype, bool product, const void *values, size_t count,
+                            bool seed_first, uint64_t *state, void *output, int64_t stride);
 
 /* As me_scan_span, with two native components of carry for complex values. */
-bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t count,
-                       bool seed_first, uint64_t state[2], void *output, int64_t stride);
+ME_EXPORT bool me_scan_span_wide(me_dtype dtype, bool product, const void *values, size_t count,
+                                 bool seed_first, uint64_t state[2], void *output, int64_t stride);
 
 /* Each component may fuse its first or second product (bits 0/1 for real,
  * 2/3 for imaginary). Zero rounds every product separately. */
-bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size_t count,
-                          bool seed_first, uint64_t state[2], void *output, int64_t stride,
-                          unsigned contraction);
+ME_EXPORT bool me_scan_span_ordered(me_dtype dtype, bool product, const void *values, size_t count,
+                                    bool seed_first, uint64_t state[2], void *output, int64_t stride,
+                                    unsigned contraction);
 
 /* Widen before accumulation. A signaling input sets *cast_invalid (sticky across spans). */
-bool me_scan_span_c64_to_c128(bool product, const void *values, size_t count, bool seed_first,
-                              uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid);
+ME_EXPORT bool me_scan_span_c64_to_c128(bool product, const void *values, size_t count, bool seed_first,
+                                        uint64_t state[2], void *output, int64_t stride, unsigned contraction, bool *cast_invalid);
 
 /* Narrow input before accumulation, collecting conversion exceptions separately. */
-bool me_scan_span_c128_to_c64(bool product, const void *values, size_t count, bool seed_first,
-                              uint64_t state[2], void *output, int64_t stride, unsigned contraction,
-                              unsigned *cast_flags);
+ME_EXPORT bool me_scan_span_c128_to_c64(bool product, const void *values, size_t count, bool seed_first,
+                                        uint64_t state[2], void *output, int64_t stride, unsigned contraction,
+                                        unsigned *cast_flags);
 
 enum {
     ME_PAIRWISE_SUM_SUCCESS = 0,
@@ -149,28 +149,28 @@ typedef struct {
     me_dtype dtype;
 } me_pairwise_sum_state;
 
-int me_pairwise_sum_init(me_pairwise_sum_state *state, me_dtype dtype);
-int me_pairwise_sum_update(me_pairwise_sum_state *state,
+ME_EXPORT int me_pairwise_sum_init(me_pairwise_sum_state *state, me_dtype dtype);
+ME_EXPORT int me_pairwise_sum_update(me_pairwise_sum_state *state,
     const void *values, size_t count);
 /* Accumulate interleaved components into two same-precision states. */
-bool me_pairwise_sum_complex_update_cast(me_pairwise_sum_state states[2], me_dtype source,
-                                         const void *values, const uint8_t *mask, size_t count,
-                                         bool cast_before_mask, size_t *accepted);
-bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype source,
-                                       const void *values, const uint8_t *mask, size_t count,
-                                       size_t *accepted);
-bool me_pairwise_sum_complex_update(me_pairwise_sum_state states[2], const void *values,
-                                    const uint8_t *mask, size_t count, size_t *accepted);
-int me_pairwise_sum_append(me_pairwise_sum_state *state,
+ME_EXPORT bool me_pairwise_sum_complex_update_cast(me_pairwise_sum_state states[2], me_dtype source,
+                                                   const void *values, const uint8_t *mask, size_t count,
+                                                   bool cast_before_mask, size_t *accepted);
+ME_EXPORT bool me_pairwise_sum_complex_update_as(me_pairwise_sum_state states[2], me_dtype source,
+                                                 const void *values, const uint8_t *mask, size_t count,
+                                                 size_t *accepted);
+ME_EXPORT bool me_pairwise_sum_complex_update(me_pairwise_sum_state states[2], const void *values,
+                                              const uint8_t *mask, size_t count, size_t *accepted);
+ME_EXPORT int me_pairwise_sum_append(me_pairwise_sum_state *state,
     const void *leaves, size_t count);
-int me_pairwise_sum_leaves(me_dtype dtype, const void *values,
+ME_EXPORT int me_pairwise_sum_leaves(me_dtype dtype, const void *values,
     size_t count, void *leaves, size_t capacity);
 /* Merge an aligned suffix state into `dst` (whose partial leaf must be empty
  * and whose leaf count must be aligned to `src`'s highest occupied tree level),
  * preserving the exact bitwise carry tree of serial streaming. */
-int me_pairwise_sum_merge(me_pairwise_sum_state *dst,
+ME_EXPORT int me_pairwise_sum_merge(me_pairwise_sum_state *dst,
     const me_pairwise_sum_state *src);
-int me_pairwise_sum_finish(me_pairwise_sum_state *state, void *output);
+ME_EXPORT int me_pairwise_sum_finish(me_pairwise_sum_state *state, void *output);
 
 /* Packed doubles (count, origin, mean offset, M2), for embedding schedulers. Counts
  * must stay exactly representable (<= 2**53). Float32 inputs are widened before
@@ -446,9 +446,9 @@ static inline bool me_argextrema_update(me_dtype dtype, const void *values,
  * Value-only extrema for resident or decoded spans; integer accumulator
  * bits use the sign- or zero-extended value, matching the graph adapter.
  */
-bool me_extrema_float(me_dtype dtype, const void *values,
+ME_EXPORT bool me_extrema_float(me_dtype dtype, const void *values,
     size_t count, uint64_t initial, bool initialized, bool minimum, uint64_t *out);
-bool me_extrema_span(me_dtype dtype, const void *values, size_t count,
+ME_EXPORT bool me_extrema_span(me_dtype dtype, const void *values, size_t count,
     uint64_t initial, bool initialized, bool minimum, uint64_t *out);
 
 #ifdef __cplusplus

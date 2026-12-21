@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Regenerate src/unicode_case_table.h from the running Python's Unicode data.
+"""Regenerate src/core/unicode_case_table.h from the running Python's Unicode data.
 
 miniexpr matches NumPy's case mapping, which is Python's full mapping: most
 codepoints map 1:1, but a handful expand (U+00DF eszett -> "SS").  The simple
 1:1 pairs and the rare expanding ones are emitted as separate tables so the
 common path stays a binary search over 8-byte entries.
 
-Usage:  python3 scripts/gen_unicode_case.py > src/unicode_case_table.h
+Usage:  python3 scripts/gen_unicode_case.py > src/core/unicode_case_table.h
 """
 
 import sys

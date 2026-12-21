@@ -1,5 +1,8 @@
 # Different Data Types Tutorial
 
+> Historical 0.x tutorial. The classic C API used below has been removed.
+> See the [migration guide](c-api-1.md) and [current examples](../examples/README.md).
+
 This tutorial shows how to work with various numeric data types in miniexpr, from integers to floating-point numbers.
 
 ## Type System Overview

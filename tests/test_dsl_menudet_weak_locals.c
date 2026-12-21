@@ -3,9 +3,9 @@
   License: BSD 3-Clause (see LICENSE.txt)
 **********************************************************************/
 #undef NDEBUG
-#include "dsl_compile_internal.h"
-#include "dsl_eval_internal.h"
-#include "functions.h"
+#include "dsl/compile.h"
+#include "dsl/eval.h"
+#include "core/builtins.h"
 
 #include <assert.h>
 #include <stdint.h>

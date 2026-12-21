@@ -1,5 +1,8 @@
 # Type Inference and Constants
 
+> Historical 0.x tutorial. The classic C API used below has been removed.
+> See the [migration guide](c-api-1.md) and [current examples](../examples/README.md).
+
 ## Important: How ME_AUTO Works with Constants
 
 When you use `ME_AUTO` as the output dtype in `me_compile()`, miniexpr automatically infers the result type. **For constants in expressions, the type is inferred from your variables.**

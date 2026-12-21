@@ -1,5 +1,8 @@
 # Parallel Processing with Thread-Safe Evaluation Tutorial
 
+> Historical 0.x tutorial. The classic C API used below has been removed.
+> See the [migration guide](c-api-1.md) and [current examples](../examples/README.md).
+
 This tutorial demonstrates how to use `me_eval()` to process data in parallel across multiple threads, maximizing performance on multi-core systems.
 
 ## Why Parallel Processing?

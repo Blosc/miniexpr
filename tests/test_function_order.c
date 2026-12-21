@@ -11,12 +11,12 @@
 
 int main(void) {
     char path[1024];
-    snprintf(path, sizeof(path), "%s/src/functions.c", MINIEXPR_SOURCE_DIR);
+    snprintf(path, sizeof(path), "%s/src/core/ast_parser.c", MINIEXPR_SOURCE_DIR);
 
     FILE *fp = fopen(path, "r");
 #if defined(__EMSCRIPTEN__)
     if (!fp) {
-        snprintf(path, sizeof(path), "%s", "/src/functions.c");
+        snprintf(path, sizeof(path), "%s", "/src/core/ast_parser.c");
         fp = fopen(path, "r");
     }
 #endif

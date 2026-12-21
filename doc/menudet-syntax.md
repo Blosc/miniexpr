@@ -1,12 +1,8 @@
 # Menudet Syntax (Canonical Reference)
 
-This is the practical, canonical reference for the Menudet language accepted by `me_compile()`.
-It focuses on what works today and the most common gotchas.
-For usage walkthroughs and end-to-end examples, see `doc/dsl-usage.md`.
-
-The [Menudet profile 0.1 (beta)](dsl-spec/0.1.md) specifies a feature-frozen, versioned
-language-independent subset with shared native/Python conformance fixtures.
-This reference describes the full native language accepted by miniexpr.
+Use `me_prepare_menudet` with a versioned program. See the [programming
+guide](dsl-usage.md), [0.1 specification](dsl-spec/0.1.md) and
+[0.2 annotations](dsl-spec/0.2.md).
 
 ## Quick start
 
@@ -53,7 +49,7 @@ Notes:
 - `me:fp=contract|fast` requires `# me:compiler=cc`; TCC supports strict only.
 - An explicit compiler pragma overrides the `ME_DSL_JIT_COMPILER` environment
   default. With no compiler pragma, that environment setting selects the default.
-  `ME_JIT_OFF` disables JIT independently of compiler selection; unavailable JIT
+  `ME_EXEC_INTERPRET` disables JIT independently of compiler selection; unavailable JIT
   execution retains best-effort interpreter fallback.
 
 ## Function signature and inputs
@@ -71,7 +67,6 @@ Supported statement forms:
 - Compound assignment: `+=`, `-=`, `*=`, `/=`, `//=`
 - Expression statement: `expr`
 - Return: `return expr`
-- Print: `print(...)`
 - Conditionals: `if` / `elif` / `else`
 - While loop: `while cond:`
 - For loop: `for i in range(...):`
@@ -171,7 +166,6 @@ Commonly supported:
 - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
 - Function calls to supported miniexpr functions (including `conj`, `real`, `imag`, `abs` for complex types)
 - Block reductions: `block_sum`, `block_prod`, `block_mean`, `block_min`, `block_max`, `block_any`, `block_all`
-- User-registered C functions/closures passed in `me_variable`
 
 DSL expressions support Python-style chained comparisons such as `0 <= x < 10`
 and `a < b <= c != d`. Operands are evaluated left-to-right, each at most once,
@@ -179,13 +173,8 @@ and later operands are skipped when an earlier comparison fails. This works in
 assignments, nested expressions, conditions, and range arguments. A `while`
 condition is re-evaluated on every iteration, including after `continue`.
 
-The native DSL front end lowers chains to temporaries and guarded statements
-before interpreter compilation or JIT IR construction. C callers can therefore
-pass raw chain syntax to `me_compile()` or `me_compile_nd_jit()` inside a DSL
-kernel (`def ...`), without Python rewriting. Generated temporaries avoid names
-in the source and infer operand types independently of the output dtype.
-Existing DSL `and`/`or` Boolean-result rules apply. The separate classic
-expression API retains its existing comparison semantics.
+C callers can pass chains directly to `me_prepare_menudet`. The front end
+lowers them to temporaries and guarded statements before evaluation.
 
 Chaining does not expand the supported operand types or functions: existing
 string-comparison and per-element reduction restrictions still apply.
@@ -267,21 +256,8 @@ Rules:
   `break`/`return` on the last allowed entry succeeds. Nested/re-entered loops
   have independent counters. Lowered condition statements do not count as body
   entries.
-- Interpreter and JIT cap errors report `ME_EVAL_ERR_INVALID_ARG`. Failed output
-  contents are unspecified, and a JIT cap error is not retried in the interpreter.
-  JIT captures the cap in its cache-keyed IR; changing the host cap after
-  compilation selects interpreter execution under the new policy.
-
-## `print(...)`
-
-`print` is supported as a DSL statement.
-
-Rules:
-
-- At least one argument is required.
-- First argument may be a format string.
-- Placeholder count must match provided values.
-- Printed expressions must be uniform/scalar for the block.
+- A loop cap error returns `ME_ERR_EVAL`. Discard partial output on failure.
+  Both the interpreter and JIT read the cap at execution time.
 
 ## Reserved names
 
@@ -304,7 +280,7 @@ When referenced, these are synthesized by DSL compiler/runtime:
 ## Strings in DSL kernels
 
 String locals and string-valued `return` statements work, for both `ME_STRING`
-and `ME_BYTES` operands; the operation set is in `doc/strings.md`. The output
+and `ME_BYTES` operands; the operation set is in [the string guide](strings.md). The output
 width is the widest of the kernel's `return` expressions, and narrower branches
 are NUL-padded into it:
 
@@ -333,11 +309,7 @@ Restrictions:
 - Reassigning incompatible dtypes to the same local is a compile-time error.
 - Return dtype must be consistent across all `return` statements.
 - Non-guaranteed return paths may compile; if execution reaches a missing return path, evaluation fails at runtime.
-- Numeric kernels with non-guaranteed returns can also be JIT-compiled. A missing
-  return on any executed element reports `ME_EVAL_ERR_INVALID_ARG`, without
-  retrying that semantic failure in the interpreter. Output contents after a
-  failed evaluation are unspecified; a kernel may already have written other
-  elements before encountering the missing return.
+- A missing return on an executed lane reports `ME_ERR_EVAL`. Discard partial output on failure.
 
 ## Compound assignment desugaring
 

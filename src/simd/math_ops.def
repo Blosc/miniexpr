@@ -1,0 +1,86 @@
+/* Single source of truth for the 37 Menudet direct math operations.
+ *
+ * Unary:  X(ENUM, NAME, LIBM_D, LIBM_F, SLEEF_D_U35, SLEEF_D_U10,
+ *           SLEEF_F_U35, SLEEF_F_U10, ACCEL_D, ACCEL_F)
+ * Binary: X(ENUM, NAME, LIBM_D, LIBM_F, SLEEF_D_U35, SLEEF_D_U10,
+ *           SLEEF_F_U35, SLEEF_F_U10, ACCEL_D, ACCEL_F)
+ *
+ * POW requires a nonpositive-base guard before calling SLEEF/vForce, so it is
+ * handled explicitly in sleef_dp.c / sleef_sp.c / math_dispatch.c.
+ */
+
+#ifndef ME_MATH_UNARY_OPS
+#define ME_MATH_UNARY_OPS(X) \
+    X(ACOS,     "acos",     acos,     acosf,     xacos,      xacos_u1,   xacosf,      xacosf_u1,   vvacos,   vvacosf) \
+    X(ACOSH,    "acosh",    acosh,    acoshf,    xacosh,     xacosh,     xacoshf,     xacoshf,     vvacosh,  vvacoshf) \
+    X(ASIN,     "asin",     asin,     asinf,     xasin,      xasin_u1,   xasinf,      xasinf_u1,   vvasin,   vvasinf) \
+    X(ASINH,    "asinh",    asinh,    asinhf,    xasinh,     xasinh,     xasinhf,     xasinhf,     vvasinh,  vvasinhf) \
+    X(ATAN,     "atan",     atan,     atanf,     xatan,      xatan_u1,   xatanf,      xatanf_u1,   vvatan,   vvatanf) \
+    X(ATANH,    "atanh",    atanh,    atanhf,    xatanh,     xatanh,     xatanhf,     xatanhf,     vvatanh,  vvatanhf) \
+    X(CBRT,     "cbrt",     cbrt,     cbrtf,     xcbrt_u1,   xcbrt_u1,   xcbrtf_u1,   xcbrtf_u1,   vvcbrt,   vvcbrtf) \
+    X(COS,      "cos",      cos,      cosf,      xcos,       xcos_u1,    xcosf,       xcosf_u1,    vvcos,    vvcosf) \
+    X(COSH,     "cosh",     cosh,     coshf,     xcosh,      xcosh,      xcoshf,      xcoshf,      vvcosh,   vvcoshf) \
+    X(ERF,      "erf",      erf,      erff,      xerf_u1,    xerf_u1,    xerff_u1,    xerff_u1,    NONE,     NONE) \
+    X(ERFC,     "erfc",     erfc,     erfcf,     xerfc_u15,  xerfc_u15,  xerfcf_u15,  xerfcf_u15,  NONE,     NONE) \
+    X(EXP,      "exp",      exp,      expf,      xexp,       xexp,       xexpf,       xexpf,       vvexp,    vvexpf) \
+    X(EXP2,     "exp2",     exp2,     exp2f,     xexp2_u35,  xexp2,      xexp2f_u35,  xexp2f,      NONE,     NONE) \
+    X(EXPM1,    "expm1",    expm1,    expm1f,    xexpm1,     xexpm1,     xexpm1f,     xexpm1f,     vvexpm1,  vvexpm1f) \
+    X(LGAMMA,   "lgamma",   lgamma,   lgammaf,   xlgamma_u1, xlgamma_u1, xlgammaf_u1, xlgammaf_u1, NONE,     NONE) \
+    X(LOG,      "log",      log,      logf,      xlog,       xlog_u1,    xlogf,       xlogf_u1,    vvlog,    vvlogf) \
+    X(LOG10,    "log10",    log10,    log10f,    xlog10,     xlog10,     xlog10f,     xlog10f,     vvlog10,  vvlog10f) \
+    X(LOG1P,    "log1p",    log1p,    log1pf,    xlog1p,     xlog1p,     xlog1pf,     xlog1pf,     vvlog1p,  vvlog1pf) \
+    X(LOG2,     "log2",     log2,     log2f,     xlog2,      xlog2,      xlog2f,      xlog2f,      vvlog2,   vvlog2f) \
+    X(SIN,      "sin",      sin,      sinf,      xsin,       xsin_u1,    xsinf,       xsinf_u1,    vvsin,    vvsinf) \
+    X(SINH,     "sinh",     sinh,     sinhf,     xsinh,      xsinh,      xsinhf,      xsinhf,      vvsinh,   vvsinhf) \
+    X(SQRT,     "sqrt",     sqrt,     sqrtf,     xsqrt,      xsqrt,      xsqrtf,      xsqrtf,      vvsqrt,   vvsqrtf) \
+    X(TAN,      "tan",      tan,      tanf,      xtan,       xtan_u1,    xtanf,       xtanf_u1,    vvtan,    vvtanf) \
+    X(TANH,     "tanh",     tanh,     tanhf,     xtanh,      xtanh,      xtanhf,      xtanhf,      vvtanh,   vvtanhf) \
+    X(TGAMMA,   "tgamma",   tgamma,   tgammaf,   xtgamma_u1, xtgamma_u1, xtgammaf_u1, xtgammaf_u1, NONE,     NONE) \
+    X(FABS,     "fabs",     fabs,     fabsf,     xfabs,      xfabs,      xfabsf,      xfabsf,      vvfabs,   vvfabsf) \
+    X(CEIL,     "ceil",     ceil,     ceilf,     xceil,      xceil,      xceilf,      xceilf,      vvceil,   vvceilf) \
+    X(FLOOR,    "floor",    floor,    floorf,    xfloor,     xfloor,     xfloorf,     xfloorf,     vvfloor,  vvfloorf) \
+    X(TRUNC,    "trunc",    trunc,    truncf,    xtrunc,     xtrunc,     xtruncf,     xtruncf,     NONE,     NONE)
+#endif
+
+#ifndef ME_MATH_BINARY_OPS
+#define ME_MATH_BINARY_OPS(X) \
+    X(ATAN2,     "atan2",     atan2,     atan2f,     xatan2,      xatan2_u1,   xatan2f,      xatan2f_u1,   vvatan2,     vvatan2f) \
+    X(COPYSIGN,  "copysign",  copysign,  copysignf,  xcopysign,   xcopysign,   xcopysignf,   xcopysignf,   vvcopysign,  vvcopysignf) \
+    X(FDIM,      "fdim",      fdim,      fdimf,      xfdim,       xfdim,       xfdimf,       xfdimf,       NONE,        NONE) \
+    X(HYPOT,     "hypot",     hypot,     hypotf,     xhypot_u35,  xhypot_u05,  xhypotf_u35,  xhypotf_u05,  NONE,        NONE) \
+    X(NEXTAFTER, "nextafter", nextafter, nextafterf, xnextafter,  xnextafter,  xnextafterf,  xnextafterf,  vvnextafter, vvnextafterf) \
+    X(REMAINDER, "remainder", remainder, remainderf, xremainder,  xremainder,  xremainderf,  xremainderf,  vvremainder, vvremainderf) \
+    X(FMOD,      "fmod",      fmod,      fmodf,      xfmod,       xfmod,       xfmodf,       xfmodf,       vvfmod,      vvfmodf) \
+    X(POW,       "pow",       pow,       powf,       xpow,        xpow,        xpowf,        xpowf,        vvpow,       vvpowf)
+#endif
+
+/* Helpers for conditional Accelerate registration (skip NONE entries). */
+#define ME_ACCEL_HAS_vvacos 1
+#define ME_ACCEL_HAS_vvacosh 1
+#define ME_ACCEL_HAS_vvasin 1
+#define ME_ACCEL_HAS_vvasinh 1
+#define ME_ACCEL_HAS_vvatan 1
+#define ME_ACCEL_HAS_vvatanh 1
+#define ME_ACCEL_HAS_vvcbrt 1
+#define ME_ACCEL_HAS_vvcos 1
+#define ME_ACCEL_HAS_vvcosh 1
+#define ME_ACCEL_HAS_vvexp 1
+#define ME_ACCEL_HAS_vvexpm1 1
+#define ME_ACCEL_HAS_vvlog 1
+#define ME_ACCEL_HAS_vvlog10 1
+#define ME_ACCEL_HAS_vvlog1p 1
+#define ME_ACCEL_HAS_vvlog2 1
+#define ME_ACCEL_HAS_vvsin 1
+#define ME_ACCEL_HAS_vvsinh 1
+#define ME_ACCEL_HAS_vvsqrt 1
+#define ME_ACCEL_HAS_vvtan 1
+#define ME_ACCEL_HAS_vvtanh 1
+#define ME_ACCEL_HAS_vvfabs 1
+#define ME_ACCEL_HAS_vvceil 1
+#define ME_ACCEL_HAS_vvfloor 1
+#define ME_ACCEL_HAS_vvatan2 1
+#define ME_ACCEL_HAS_vvcopysign 1
+#define ME_ACCEL_HAS_vvnextafter 1
+#define ME_ACCEL_HAS_vvremainder 1
+#define ME_ACCEL_HAS_vvfmod 1
+#define ME_ACCEL_HAS_vvpow 1
